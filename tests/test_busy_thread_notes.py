@@ -142,6 +142,27 @@ class BusyThreadNotes(unittest.TestCase):
         self.assertEqual(hook("16"), "")
         self.assertEqual(len(self.jobs), 1)
 
+    def test_note_sent_during_a_stop_and_taken_by_the_dying_run_comes_back(self):  # review r2-1
+        relay.threads_db("17", title="x", state="working", sid="s", last="")
+        relay.thread_job("17", "NOTE: m", live=True)
+        hook("17")  # the run took it, then the /stop killed the run
+        with mock.patch.object(relay, "run_claude", side_effect=relay.StopRun()):
+            with self.assertRaises(relay.StopRun):
+                relay.thread_run("17", "go")
+        with mock.patch.object(relay, "thread_run") as tr:
+            self.jobs.pop()[1]()
+        tr.assert_called_once_with("17", "NOTE: m")
+
+    def test_topic_note_is_its_own_run_and_a_crash_end_is_not_stated(self):  # review r2-3
+        relay.threads_db("18", title="x", state="working", sid="s", last="")
+        with mock.patch.object(relay, "eyes_on", return_value=None):
+            relay.thread_dispatch(("to", "18", "go on | topic=site"), "")
+        self.assertEqual(hook("18"), "")
+        for out, stated in (("crash text", False), ("ok\n@@STATE: review", True)):
+            with mock.patch.object(relay, "run_claude", return_value=mock.Mock(stdout=out, stderr="")):
+                relay.thread_run("18", "go")
+            self.assertIs(relay.threads_db()["18"]["stated"], stated)
+
 
 class ApplyHold(unittest.TestCase):
     setUp, tearDown = test_threads.ThreadTests.setUp, test_threads.ThreadTests.tearDown

@@ -1377,10 +1377,10 @@ def stop_runs(keys=None):
         _stopped_votes.update(votes)
     for key, rec in list(_inflight.items()):  # off the disk before the kills (Instinct round 9)
         if key in old and hit(job_worker(rec)):
+            if "thread" in rec:  # #245 review F2: a stopped note never reaches a later run from the inbox
+                inbox_take(rec["thread"][0], key)  # file first: a crash before the record goes = a re-run, never a revived note (r2-2)
             _claimed.discard(key)
             inflight(key)
-            if "thread" in rec:  # #245 review F2: a stopped note never reaches a later run from the inbox
-                inbox_take(rec["thread"][0], key)
     # Work queued after this /stop (its count is the new one) is spared, like in the queues below (Instinct
     # round 10): a message that reached an idle worker while the stop waited for a send still gets its answer.
     new = lambda p: getattr(p, "stops", None) is not None and p.stops == stop_mark(getattr(p, "relay_key", None))
@@ -2314,6 +2314,7 @@ def thread_run(n, prompt):
             threads_db(n, sid=sid)  # saved first: a run stopped by an update goes on in this session
             r = run_claude(owner_args(CFG, sid, new, rules, [st("threads")], effort, model, inbox_dir(n), tag), folder, prompt)
     except StopRun:  # /stop already set the thread's state
+        inbox_untake(n)  # stop_runs removed the stopped notes first: only notes sent after the /stop come back (r2-1)
         raise
     except subprocess.TimeoutExpired as e:  # the session keeps its work: go on, never a raw error to the owner
         inbox_untake(n)
