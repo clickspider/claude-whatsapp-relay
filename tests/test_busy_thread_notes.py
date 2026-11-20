@@ -1,0 +1,125 @@
+"""#245: a note for a busy thread reaches its running run (hook inbox), is never run twice, and an apply
+is not starved by thread runs. Run: python3 -m unittest discover tests"""
+import json, os, sys, time, unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import relay  # noqa: E402
+import test_threads  # noqa: E402
+import thread_inbox  # noqa: E402
+
+
+def hook(n, event="PostToolUse", **extra):
+    return thread_inbox.main(["thread_inbox.py", relay.inbox_dir(n), "t1"], json.dumps(dict(hook_event_name=event, **extra)))
+
+
+class BusyThreadNotes(unittest.TestCase):
+    setUp, tearDown = test_threads.ThreadTests.setUp, test_threads.ThreadTests.tearDown
+
+    def test_note_reaches_busy_run_and_is_not_run_again(self):
+        relay.threads_db("5", title="site", state="working", sid="s", last="")
+        relay.thread_job("5", "NOTE FROM THE COORDINATOR: v2 approved", live=True)
+        out = json.loads(hook("5"))["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "PostToolUse")
+        self.assertIn("v2 approved", out["additionalContext"])
+        self.assertTrue(out["additionalContext"].startswith("NEW NOTE FOR THIS THREAD [relay t1]"))
+        self.assertEqual(hook("5"), "")  # handed over once
+        with mock.patch.object(relay, "thread_run") as tr:
+            self.jobs.pop()[1]()
+        tr.assert_not_called()
+        self.assertIn("NOTE (read by the run that was busy)", relay.read(relay.st("threads/5.md")))
+        self.assertEqual(os.listdir(relay.inbox_dir("5")), [])
+        self.assertEqual(relay._inflight, {})
+
+    def test_note_not_handed_over_runs_as_before_and_leaves_the_inbox(self):
+        relay.threads_db("6", title="x", state="working", sid="s", last="")
+        relay.thread_job("6", "NOTE FROM THE COORDINATOR: fix the table", live=True)
+        with mock.patch.object(relay, "thread_run") as tr:
+            self.jobs.pop()[1]()
+        tr.assert_called_once_with("6", "NOTE FROM THE COORDINATOR: fix the table")
+        self.assertEqual(hook("6"), "")  # its own run never gets it a second time from the inbox
+
+    def test_stop_blocks_with_the_note(self):
+        relay.threads_db("7", title="x", state="working", sid="s", last="")
+        relay.thread_job("7", "NOTE: a", live=True)
+        relay.thread_job("7", "NOTE: b", live=True)
+        out = json.loads(hook("7", "Stop", stop_hook_active=True))
+        self.assertEqual(out["decision"], "block")
+        self.assertLess(out["reason"].index("NOTE: a"), out["reason"].index("NOTE: b"))  # in the order they came
+        self.assertEqual(hook("7", "Stop"), "")  # nothing new: the run may stop
+
+    def test_subagent_step_and_internal_jobs_take_nothing(self):
+        relay.threads_db("8", title="x", state="working", sid="s", last="")
+        relay.thread_job("8", relay.TIMEOUT_NOTE + "go on")  # relay's own go-on jobs are never handed to a run
+        self.assertFalse(os.path.isdir(relay.inbox_dir("8")) and os.listdir(relay.inbox_dir("8")))
+        relay.thread_job("8", "NOTE: c", live=True)
+        self.assertEqual(hook("8", agent_id="a1"), "")  # a subagent's tool step: the main run gets it later
+        self.assertIn("NOTE: c", hook("8"))
+        self.assertEqual(thread_inbox.main(["x", "/nonexistent", "t1"], "{}"), "")
+        relay.thread_job("8", "NOTE: f", live=True)
+        self.assertEqual(thread_inbox.main(["x", relay.inbox_dir("8")], "{}"), "")  # no tag: nothing taken
+        self.assertIn("NOTE: f", thread_inbox.main(["x", relay.inbox_dir("8"), "t1"], "not json"))
+
+    def test_eyes_turn_done_when_the_busy_run_finished(self):
+        relay.threads_db("9", title="x", state="working", sid="s", last="")
+        relay.thread_job("9", "NOTE: d", live=True, eye=["m1", "s1"])
+        hook("9")
+        relay.threads_db("9", state="review")
+        with mock.patch.object(relay, "react_on", return_value=True), \
+                mock.patch.object(relay, "thread_eyes_done") as done:
+            self.jobs.pop()[1]()
+        done.assert_called_once_with("9", [["m1", "s1"]])
+
+    def test_only_thread_runs_get_the_hooks(self):
+        s = lambda a: json.loads(a[a.index("--settings") + 1])  # noqa: E731
+        self.assertNotIn("hooks", s(relay.owner_args(relay.CFG, "sid", True)))
+        h = s(relay.owner_args(relay.CFG, "sid", True, inbox="/x/thread-inbox/5", tag="ab12"))["hooks"]
+        self.assertEqual(set(h), {"PostToolUse", "Stop"})
+        self.assertTrue(h["Stop"][0]["hooks"][0]["command"].endswith("thread_inbox.py /x/thread-inbox/5 ab12"))
+
+    def test_restart_merge_clears_the_inbox(self):
+        relay.threads_db("3", title="x", state="working", sid="s", last="")
+        relay.inbox_put("3", "thread-3-2", "NOTE: e")
+        relay.write(relay.st("inflight.json"), json.dumps({"thread-3-2": {"thread": ["3", "NOTE: e"]}}))
+        with mock.patch.object(relay, "thread_job"):
+            relay.resume_jobs()
+        self.assertEqual(hook("3"), "")
+
+
+class ApplyHold(unittest.TestCase):
+    setUp, tearDown = test_threads.ThreadTests.setUp, test_threads.ThreadTests.tearDown
+
+    def test_fresh_flag_holds_new_runs(self):
+        flag = relay.st("apply-waiting")
+        relay.write(flag, "")
+        naps = []
+        with mock.patch.object(relay.time, "sleep", lambda s: naps.append(s) or os.remove(flag)):
+            relay.apply_hold()
+        self.assertEqual(len(naps), 1)
+
+    def test_no_flag_or_stale_flag_never_holds(self):
+        with mock.patch.object(relay.time, "sleep", side_effect=AssertionError("held")):
+            relay.apply_hold()
+            flag = relay.st("apply-waiting")
+            relay.write(flag, "")
+            old = time.time() - relay.APPLY_FLAG_MAX - 60
+            os.utime(flag, (old, old))
+            relay.apply_hold()
+
+    def test_thread_run_waits_before_it_starts_and_trusts_its_own_tag(self):
+        relay.threads_db("4", title="x", state="working", sid="", last="")
+        order, args = [], []
+        with mock.patch.object(relay, "apply_hold", lambda: order.append("hold")), \
+                mock.patch.object(relay, "run_claude", lambda a, *_: order.append("run") or args.append(a)
+                                  or mock.Mock(stdout="ok @@STATE: review", stderr="")):
+            relay.thread_run("4", "go")
+        self.assertEqual(order, ["hold", "run"])
+        a = args[0]
+        tag = json.loads(a[a.index("--settings") + 1])["hooks"]["Stop"][0]["hooks"][0]["command"].split()[-1]
+        self.assertIn(f"NEW NOTE FOR THIS THREAD [relay {tag}]", a[a.index("--append-system-prompt") + 1])
+
+
+if __name__ == "__main__":
+    unittest.main()
