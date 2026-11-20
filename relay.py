@@ -1379,6 +1379,8 @@ def stop_runs(keys=None):
         if key in old and hit(job_worker(rec)):
             _claimed.discard(key)
             inflight(key)
+            if "thread" in rec:  # #245 review F2: a stopped note never reaches a later run from the inbox
+                inbox_take(rec["thread"][0], key)
     # Work queued after this /stop (its count is the new one) is spared, like in the queues below (Instinct
     # round 10): a message that reached an idle worker while the stop waited for a send still gets its answer.
     new = lambda p: getattr(p, "stops", None) is not None and p.stops == stop_mark(getattr(p, "relay_key", None))
@@ -2195,7 +2197,8 @@ def thread_dispatch(note, owner_text):
     threads_db(a, state="working", **({"effort": effort} if effort else {}), **({"topic": topic} if topic else {}),
                **({"model": model} if model else {}))
     prompt = f"NOTE FROM THE COORDINATOR: {b}" + (f"\n\n{name} SAID:\n{owner_text}" if owner_text else "")
-    thread_job(a, prompt, live=True, eye=eyes_on(a))
+    # a note that changes the model, effort or topic needs its own run (review F7): no hand-over to the busy one
+    thread_job(a, prompt, live=not (effort or model or topic), eye=eyes_on(a))
     return f"Sent to #{a}."
 
 
@@ -2228,6 +2231,17 @@ def inbox_take(n, key):
     return True  # no file (write failed, old record): run it
 
 
+def inbox_untake(n):
+    """#245 review F1: the run that took notes ended on a limit, a timeout or an error, so it may never have
+    acted on them: they go back to the inbox, and their queued jobs run them as before."""
+    try:
+        for f in os.listdir(inbox_dir(n)):
+            if f.endswith(".md.taken"):
+                os.replace(os.path.join(inbox_dir(n), f), os.path.join(inbox_dir(n), f[:-6]))
+    except (OSError, KeyError):
+        pass
+
+
 def thread_job(n, prompt, live=False, eye=None):
     """live: a coordinator note, which a run of thread n that is busy now may get from its inbox (#245)."""
     key = f"thread-{n}-{time.time()}"
@@ -2240,7 +2254,7 @@ def thread_job(n, prompt, live=False, eye=None):
         if live and not inbox_take(n, key):  # the run before this one read it already: no second run
             thread_log(n, "NOTE (read by the run that was busy)", prompt)
             t = threads_db().get(n, {})
-            if eye and t.get("state") in ("review", "closed") and react_on(CFG):
+            if eye and t.get("stated") and t.get("state") in ("review", "closed") and react_on(CFG):
                 thread_eyes_done(n, [eye])
             return
         inflight(key, {"thread": [n, prompt], "ran": True})  # a restart now: go on, not start fresh
@@ -2255,12 +2269,16 @@ def apply_hold():
     """#245: an apply script waits for a moment with no claude run, and long thread runs back to back starved
     it (#242, 20 Nov 2026: 30 min, never quiet). It touches <state>/apply-waiting before it waits and removes
     it at its end; while the file is there, new thread runs wait here. Runs that already started finish normally: nothing is cut."""
+    said = False
     while True:
         try:
-            if time.time() - os.path.getmtime(st("apply-waiting")) > APPLY_FLAG_MAX:
+            if abs(time.time() - os.path.getmtime(st("apply-waiting"))) > APPLY_FLAG_MAX:  # also a future mtime
                 return
         except (OSError, KeyError):
             return
+        if not said:
+            print(f"{owner_now():%H:%M} an apply waits (apply-waiting): new thread runs wait for it", flush=True)
+            said = True
         time.sleep(5)
 
 
@@ -2280,9 +2298,9 @@ def thread_run(n, prompt):
     folder, limit = CFG["owner"]["folder"], CFG["owner"]["max_context_tokens"]
     effort = t.get("effort", auto_effort(t["title"]))
     model = CFG["threads"]["models"].get(pick_model(t.get("model", ""), effort, t["title"], t.get("topic", ""), task), "")
-    apply_hold()
     try:
         with _tsem[0]:  # max_parallel runs at once; the others wait their turn
+            apply_hold()  # inside: a run that waited for a slot also waits for the apply (review F4)
             if not new and limit and context_tokens(sid) > limit:  # big session: hand off, start fresh
                 note = run_claude(owner_args(CFG, sid, False, rules, [st("threads")], effort, model), folder,
                                   HANDOFF_PROMPT).stdout.strip()
@@ -2298,8 +2316,10 @@ def thread_run(n, prompt):
     except StopRun:  # /stop already set the thread's state
         raise
     except subprocess.TimeoutExpired as e:  # the session keeps its work: go on, never a raw error to the owner
+        inbox_untake(n)
         return thread_timeout(n, t, sid, task, e)
     except Exception as e:  # usage limit, other errors: never leave the thread "working" with no run
+        inbox_untake(n)
         threads_db(n, sid=sid if not new else t.get("sid", ""), state="blocked",
                    last=(f"Paused on the Claude limit, goes on by itself after {e.when or 'the reset'}"
                          if isinstance(e, ClaudeLimit) else f"Run failed: {e}")[:160])
@@ -2312,7 +2332,7 @@ def thread_run(n, prompt):
     thread_log(n, f"THREAD ({state})", body)
     main_log(f"#{n} {t['title']} ({state})", body)
     threads_db(n, sid=sid, state="closed" if state == "done" else state,
-               last=(body.splitlines() or [""])[0][:160], timeouts=0, reported=time.time())
+               last=(body.splitlines() or [""])[0][:160], timeouts=0, reported=time.time(), stated=bool(m))
     if m and state in ("done", "review") and react_on(CFG):  # m: a stated end, not a crash's stderr
         thread_eyes_done(n, t.get("eyes", []))  # blocked keeps its 👀: it still waits
     digest_soon()

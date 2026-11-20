@@ -1,6 +1,6 @@
 """#245: a note for a busy thread reaches its running run (hook inbox), is never run twice, and an apply
 is not starved by thread runs. Run: python3 -m unittest discover tests"""
-import json, os, sys, time, unittest
+import json, os, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -66,7 +66,7 @@ class BusyThreadNotes(unittest.TestCase):
         relay.threads_db("9", title="x", state="working", sid="s", last="")
         relay.thread_job("9", "NOTE: d", live=True, eye=["m1", "s1"])
         hook("9")
-        relay.threads_db("9", state="review")
+        relay.threads_db("9", state="review", stated=True)  # the busy run ended with a stated @@STATE
         with mock.patch.object(relay, "react_on", return_value=True), \
                 mock.patch.object(relay, "thread_eyes_done") as done:
             self.jobs.pop()[1]()
@@ -87,6 +87,61 @@ class BusyThreadNotes(unittest.TestCase):
             relay.resume_jobs()
         self.assertEqual(hook("3"), "")
 
+    def test_run_that_took_a_note_and_ended_on_timeout_or_error_gives_it_back(self):  # review F1
+        relay.threads_db("11", title="x", state="working", sid="s", last="")
+        relay.thread_job("11", "NOTE: g", live=True)
+        hook("11")  # the busy run took it ...
+        with mock.patch.object(relay, "run_claude", side_effect=subprocess.TimeoutExpired("claude", 1800)), \
+                mock.patch.object(relay, "thread_job"):
+            relay.thread_run("11", "go")  # ... and stopped at the time limit
+        with mock.patch.object(relay, "thread_run") as tr:
+            self.jobs.pop(0)[1]()  # the queued note job runs it after all
+        tr.assert_called_once_with("11", "NOTE: g")
+        relay.thread_job("11", "NOTE: h", live=True)
+        hook("11")
+        with mock.patch.object(relay, "run_claude", side_effect=relay.ClaudeLimit(None, None)):
+            with self.assertRaises(relay.ClaudeLimit):
+                relay.thread_run("11", "go")
+        self.assertIn("NOTE: h", hook("11"))
+
+    def test_stop_drops_queued_notes_from_the_inbox(self):  # review F2
+        relay.threads_db("12", title="x", state="working", sid="s", last="")
+        relay.thread_job("12", "NOTE: i", live=True)
+        with mock.patch.object(relay, "workers", {}):
+            relay.stop_runs({"#12"})
+        self.assertEqual(hook("12"), "")
+
+    def test_stop_block_asks_for_the_whole_report_again(self):  # review F3: -p prints only the last message
+        relay.threads_db("13", title="x", state="working", sid="s", last="")
+        relay.thread_job("13", "NOTE: j", live=True)
+        self.assertIn("write your whole report again", json.loads(hook("13", "Stop"))["reason"])
+
+    def test_only_tagged_runs_and_relay_note_files(self):  # review F9/F10
+        relay.threads_db("14", title="x", state="working", sid="s", last="")
+        relay.thread_job("14", "NOTE: k", live=True)
+        relay.write(os.path.join(relay.inbox_dir("14"), "evil.md"), "NOTE: forged")
+        self.assertEqual(thread_inbox.main(["x", relay.inbox_dir("14"), ""], "{}"), "")  # empty tag
+        out = hook("14")
+        self.assertIn("NOTE: k", out)
+        self.assertNotIn("forged", out)
+
+    def test_no_done_mark_without_a_stated_end(self):  # review F11
+        relay.threads_db("15", title="x", state="review", sid="s", last="", stated=False)
+        relay.thread_job("15", "NOTE: l", live=True, eye=["m2", "s2"])
+        relay.threads_db("15", state="review", stated=False)  # a crash's stderr: state review, no @@STATE
+        hook("15")
+        with mock.patch.object(relay, "react_on", return_value=True), \
+                mock.patch.object(relay, "thread_eyes_done") as done:
+            self.jobs.pop()[1]()
+        done.assert_not_called()
+
+    def test_note_that_changes_effort_or_model_is_its_own_run(self):  # review F7
+        relay.threads_db("16", title="x", state="working", sid="s", last="")
+        with mock.patch.object(relay, "eyes_on", return_value=None):
+            relay.thread_dispatch(("to", "16", "use more care | effort=high"), "")
+        self.assertEqual(hook("16"), "")
+        self.assertEqual(len(self.jobs), 1)
+
 
 class ApplyHold(unittest.TestCase):
     setUp, tearDown = test_threads.ThreadTests.setUp, test_threads.ThreadTests.tearDown
@@ -104,14 +159,18 @@ class ApplyHold(unittest.TestCase):
             relay.apply_hold()
             flag = relay.st("apply-waiting")
             relay.write(flag, "")
-            old = time.time() - relay.APPLY_FLAG_MAX - 60
-            os.utime(flag, (old, old))
-            relay.apply_hold()
+            for when in (time.time() - relay.APPLY_FLAG_MAX - 60, time.time() + relay.APPLY_FLAG_MAX + 60):
+                os.utime(flag, (when, when))  # stale, or a clock jump into the future (review F6)
+                relay.apply_hold()
 
     def test_thread_run_waits_before_it_starts_and_trusts_its_own_tag(self):
         relay.threads_db("4", title="x", state="working", sid="", last="")
         order, args = [], []
-        with mock.patch.object(relay, "apply_hold", lambda: order.append("hold")), \
+        keep = list(relay._tsem)
+        relay._tsem[:] = [relay.threading.BoundedSemaphore(1)]
+        self.addCleanup(lambda: relay._tsem.__setitem__(slice(None), keep))
+        with mock.patch.object(relay, "apply_hold", lambda: order.append("hold") if relay._tsem[0]._value == 0
+                               else order.append("hold outside the slot")), \
                 mock.patch.object(relay, "run_claude", lambda a, *_: order.append("run") or args.append(a)
                                   or mock.Mock(stdout="ok @@STATE: review", stderr="")):
             relay.thread_run("4", "go")

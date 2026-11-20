@@ -10,7 +10,12 @@ A note handed over here is renamed to <name>.taken; its queued job sees that and
 again (relay.py inbox_take). Plain code, stdlib only, never fails the run: any error = no note."""
 import json
 import os
+import re
 import sys
+
+NAME = re.compile(r"thread-[0-9]+-[0-9.]+\.md")  # only the relay's own note files (review F10)
+STOP_TAIL = ("\n\n(Only your LAST message reaches the coordinator: after you act on this note, write your whole "
+             "report again, with every @@ line and the @@STATE line.)")
 
 HEAD = ("NEW NOTE FOR THIS THREAD [relay {tag}] (it came in while you worked; it is newer than your brief "
         "and any decision in it wins over your plan; act on it now, and do not report that you still wait "
@@ -21,7 +26,7 @@ def take(inbox):
     """Rename each waiting note to .taken (atomic: a note is handed over once) and return the texts."""
     out = []
     for f in sorted(os.listdir(inbox)):
-        if not f.endswith(".md"):
+        if not NAME.fullmatch(f):
             continue
         p = os.path.join(inbox, f)
         try:
@@ -46,7 +51,7 @@ def main(argv, stdin):
         return ""
     text = HEAD.format(tag=argv[2]) + "\n\n" + "\n\n---\n\n".join(notes)
     if name == "Stop":
-        return json.dumps({"decision": "block", "reason": text})
+        return json.dumps({"decision": "block", "reason": text + STOP_TAIL})
     return json.dumps({"hookSpecificOutput": {"hookEventName": name or "PostToolUse", "additionalContext": text}})
 
 
