@@ -12,7 +12,7 @@ Owner commands for an agent named <n>:
   /new = fresh owner conversation
 All user-specific values live in the config file. See SECURITY.md.
 """
-import base64, contextlib, datetime, difflib, email.utils, fcntl, hashlib, json, os, queue, random, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
+import base64, contextlib, csv, datetime, difflib, email.utils, fcntl, hashlib, json, os, queue, random, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request, uuid, wave
 from collections import Counter, defaultdict, deque
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -30,6 +30,7 @@ PERMISSION_MODES = {"default", "acceptEdits", "plan", "auto", "dontAsk"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --effort; "" = the CLI default
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 JID_RE = re.compile(r"^\d{5,25}@(s\.whatsapp\.net|g\.us|lid)$")
+LEAD_PREFIX_RE = re.compile(r"^[\w ,.!?'&:-]{10,80}$")  # #242: plain text only, safe as a TOML string and a poll line
 NAME_RE = re.compile(r"^[a-z]+$")  # owner commands are /<name>
 RESERVED_NAMES = ("new", "stop", "publish", "threads")  # owner command words: an agent of that name hides them
 UNTRUSTED_OPEN, UNTRUSTED_CLOSE = "<<<UNTRUSTED", "UNTRUSTED>>>"
@@ -93,7 +94,8 @@ AGENT_DEFAULTS = {"name": "", "jid": "", "live": False, "trust": "draft", "trigg
                   "unrestricted": False, "load_claude_connectors": False, "plugin_dirs": [], "max_context_tokens": 200_000, "inbox": False,
                   "group_label": "", "ask_contact": False, "use_owner_voice": None, "quiet_hours": True, "gifs": False, "images": False, "videos": False, "files": False, "mentions": False,
                   "self_per_day": 0, "auto_reply": "", "turns_per_day": None, "trial_hours": 0,
-                  "turns_message": "", "trial_message": "", "status_marks": True}
+                  "turns_message": "", "trial_message": "", "status_marks": True,
+                  "lead_prefix": "", "leads_per_day": 20, "leads_csv": "", "rules": ""}
 
 
 # ---------- config ----------
@@ -151,6 +153,8 @@ def normalize_agent(cfg, a, base):
     a["write_also"] = [_path(d, base) for d in a["write_also"]]
     a["plugin_dirs"] = [_path(d, base) for d in a["plugin_dirs"]]
     a["extra_mcp_config"] = _path(a["extra_mcp_config"], base)
+    a["leads_csv"] = _path(a["leads_csv"], base)
+    a["rules"] = _path(a["rules"], base)
     a["timezone"] = a["timezone"] or cfg["quiet_hours"]["timezone"]
     if a["self_tags"] is None:
         a["self_tags"] = cfg["groups"]["self_tags"]
@@ -250,7 +254,17 @@ def validate(cfg):
         if n in names:
             err.append(f"agent name '{n}' is used twice.")
         names.add(n)
-        if not JID_RE.match(a["jid"]):
+        if a["lead_prefix"]:  # #242: a lead agent answers NEW numbers, so it has no chat of its own
+            if a["jid"]:
+                err.append(f'agent {n}: a lead agent (lead_prefix) has jid = "": it answers new numbers, not one chat.')
+            if not LEAD_PREFIX_RE.match(str(a["lead_prefix"])):
+                err.append(f"agent {n}: lead_prefix must be 10-80 letters, digits, spaces or ,.!?'&:-")
+            if a["trigger"] != "all" or a["inbox"] or a["checkins"] or a["self_per_day"]:
+                err.append(f"agent {n}: a lead agent needs trigger = \"all\" and no inbox, checkins or self_per_day.")
+            v = a["leads_per_day"]
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= 100:
+                err.append(f"agent {n}: leads_per_day must be a whole number 1-100.")
+        elif not JID_RE.match(a["jid"]):
             err.append(f"agent {n}: jid must look like 15551234567@s.whatsapp.net or 1203...@g.us")
         elif a["live"] and re.search(r"0{6,}", a["jid"]):
             err.append(f"agent {n}: jid is still a placeholder.")
@@ -263,8 +277,8 @@ def validate(cfg):
         bad = [t for t in a["tools"] if t not in FILE_TOOLS + OPT_TOOLS]
         if bad:
             err.append(f"agent {n}: tools {bad} are not allowed. Agents get file tools only (plus WebSearch, WebFetch, Skill).")
-        if not os.path.isfile(os.path.join(a["dir"], "RULES.md")):
-            err.append(f"agent {n}: {a['dir']}/RULES.md is missing.")
+        if not os.path.isfile(a["rules"] or os.path.join(a["dir"], "RULES.md")):
+            err.append(f"agent {n}: {a['rules'] or a['dir'] + '/RULES.md'} is missing.")
         if o["folder"] and os.path.realpath(o["folder"]).startswith(os.path.realpath(a["home"]) + os.sep) \
                 or os.path.realpath(a["home"]) == os.path.realpath(o["folder"] or "/nonexistent"):
             err.append(f"agent {n}: home must not be your whole owner folder (or a parent of it).")
@@ -460,7 +474,7 @@ def owner_args(cfg, sid, new, extra_prompt="", extra_dirs=(), effort=None, model
 def agent_args(cfg, a, sid, new):
     """Audit H1: every agent is --restricted + --strict-mcp-config + file tools + own folders,
     unless the owner opted into 'unrestricted' (two danger switches)."""
-    rules = os.path.join(a["dir"], "RULES.md")
+    rules = a.get("rules") or os.path.join(a["dir"], "RULES.md")
     settings = {}
     claude, tools = cfg["paths"]["claude"], ",".join(t for t in a["tools"] if t in FILE_TOOLS + OPT_TOOLS)
     web = [t for t in a["tools"] if t in OPT_TOOLS]
@@ -512,7 +526,7 @@ def agent_args(cfg, a, sid, new):
 
 LIMIT_FLAGS = ("turns", "turns-told", "trial-start", "trial-told", "trial-warned", "trial-ended")
 # Every flag() file. tests/test_audit168.py checks that each flag(a, "<key>") in this file is listed here.
-STATE_FLAGS = LIMIT_FLAGS + ("last-in", "next-checkin", "paused", "pending", "reminders", "self-sent", "session-id")
+STATE_FLAGS = LIMIT_FLAGS + ("leads-told", "last-in", "next-checkin", "paused", "pending", "reminders", "self-sent", "session-id")
 # Files a Claude session loads as instructions or settings (the owner's sessions read the dossier too).
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md")
 
@@ -552,6 +566,7 @@ def agent_write_denies(a):
     (CLAUDE.md, .claude/) in any folder it reaches, or read_also outside home/write_also."""
     d, writable = a["dir"], [a["home"]] + a["write_also"]
     paths = [os.path.join(d, f) for f in STATE_FLAGS + ("RULES.md",)] + [os.path.join(d, "inbox", "**")]
+    paths += [a["rules"]] if a.get("rules") else []  # a lead's rules are its template's RULES.md (#242)
     for root in dict.fromkeys([d, a["home"]] + a["read_also"] + a["write_also"]):
         paths += [f"{root}/{f}" for f in INSTRUCTION_FILES] + [f"{root}/**/{f}" for f in INSTRUCTION_FILES]
         paths += [f"{root}/.claude/**", f"{root}/**/.claude/**"]
@@ -2669,11 +2684,12 @@ CONTACT_JID_RE = re.compile(r"^[1-9]\d{7,14}@s\.whatsapp\.net$")  # one person; 
 CONTACT_TZ_RE = re.compile(r"^[A-Za-z]+(/[A-Za-z0-9_+-]+){0,2}$")
 CONTACT_BOOL = ("live", "use_owner_voice", "status_marks", "quiet_hours", "inbox", "images", "videos", "files", "gifs")
 CONTACT_INT = {"max_context_tokens": (10_000, 200_000), "self_per_day": (0, 50), "turns_per_day": (0, 200),
-               "trial_hours": (0, 720)}
+               "trial_hours": (0, 720), "leads_per_day": (1, 100)}
 CONTACT_BASE = {"live": True, "trust": "reply", "trigger": "all", "use_owner_voice": True, "status_marks": False,
                 "inbox": True, "max_context_tokens": 100_000}
 CONTACT_KEYS = ("name", "jid", "live", "trust", "trigger", "use_owner_voice", "status_marks", "timezone",
-                "quiet_hours", "inbox", "images", "videos", "files", "gifs") + tuple(CONTACT_INT)
+                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "lead_prefix") + tuple(CONTACT_INT)
+CONTACT_LEAD = "lead"  # '@@CONTACT: <name> | lead | lead_prefix=<text> | ...' = a lead agent (#242), no phone
 
 
 def parse_contact(line):
@@ -2684,7 +2700,9 @@ def parse_contact(line):
         return f, note, ["give at least '<name> | <phone>'"]
     f["name"] = parts[0].lower()
     num = re.sub(r"[\s+()-]", "", parts[1])
-    f["jid"] = num if "@" in num else num + "@s.whatsapp.net"
+    f["jid"] = "" if num.lower() == CONTACT_LEAD else num if "@" in num else num + "@s.whatsapp.net"
+    if not f["jid"]:
+        f["inbox"] = False  # a lead agent has no chat to send inbox notes to
     kv, note, err = parse_keys(parts[2:])
     f.update(kv)
     return f, note, err
@@ -2702,7 +2720,7 @@ def parse_keys(parts):
             f[k] = v.lower() == "true"
         elif k in CONTACT_INT and re.fullmatch(r"\d{1,6}", v):
             f[k] = int(v)
-        elif k in ("trust", "trigger", "timezone") and eq:
+        elif k in ("trust", "trigger", "timezone", "lead_prefix") and eq:
             f[k] = v
         elif p:
             err.append(f"'{p}' is not allowed (keys: {', '.join(CONTACT_KEYS[2:])}, note)")
@@ -2718,7 +2736,10 @@ def check_contact(f, cfg):
         err.append(f"name '{n}' must be lowercase letters only, not {RESERVED_NAMES}, not starting with 'as'")
     elif any(a["name"] == n for a in agents(cfg)):
         err.append(f"an agent '{n}' already exists")
-    if not CONTACT_JID_RE.match(jid):
+    if f.get("lead_prefix") or not jid:  # #242: a lead agent: 'lead' instead of the phone, and a prefix
+        if jid or not f.get("lead_prefix"):
+            err.append(f"a lead agent needs '{CONTACT_LEAD}' instead of the phone, and lead_prefix=<text>")
+    elif not CONTACT_JID_RE.match(jid):
         err.append(f"'{jid}' is not a phone number with country code (e.g. 972501234567)")
     elif jid == cfg["owner"]["jid"] or any(a["jid"] == jid for a in agents(cfg)):
         err.append(f"{jid} is already the owner or an agent")
@@ -2743,6 +2764,8 @@ def check_values(f):
     for k, (lo, hi) in CONTACT_INT.items():
         if k in f and (not isinstance(f[k], int) or isinstance(f[k], bool) or not lo <= f[k] <= hi):
             err.append(f"{k} must be a whole number {lo}-{hi}")
+    if "lead_prefix" in f and not LEAD_PREFIX_RE.match(str(f["lead_prefix"])):
+        err.append("lead_prefix must be 10-80 letters, digits, spaces or ,.!?'&:-")
     if "timezone" in f:
         try:
             if not CONTACT_TZ_RE.match(str(f["timezone"])):
@@ -2794,7 +2817,9 @@ def contact_gate_ask(line):
     first = "".join(f"\n\nInbox note {x}: {f['name']}'s helper writes its first message from it, right after "
                     f"Add, with no draft step:\n{t}" for x, t in notes)
     send_text(OWNER, f"New contact agent for relay.config.toml:\n\n{block}{first}")
-    question = f"Add contact {f['name']} (+{f['jid'].split('@')[0]})?"
+    question = (f"Add contact {f['name']} (+{f['jid'].split('@')[0]})?" if f["jid"] else
+                f"Add lead agent {f['name']}? It answers every NEW number whose first message starts with "
+                f"\"{f['lead_prefix']}\".")
     try:
         mid = api("poll", {"recipient": OWNER, "question": question, "options": [CONTACT_ADD, CONTACT_NO],
                            "selectable_count": 1}).get("message_id")
@@ -3586,7 +3611,11 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
     # a contact never sees the limit line (#204): the job parks, resumes after the reset, owner gets limit_notice
     out = run_agent(a, f"{note}{label} #1: {untrusted(text)}")
     mark_sending(msg_id)
-    deliver(jid, a, out, dry, refs=refs)
+    try:
+        deliver(jid, a, out, dry, refs=refs)
+    finally:
+        if a.get("lead_of"):
+            lead_sync(a)
 
 
 def owner_command(name, arg):
@@ -4275,8 +4304,150 @@ def limit_notice(e):
 _limit_noted = set()
 
 
+# ---------- lead agents (#242, Daniel 20 Nov 2026) ----------
+# A lead agent (lead_prefix set, jid "") answers NEW numbers whose first text starts with its prefix (the
+# prefilled wa.me text of a landing page). Every other unknown chat stays ignored. Each lead becomes its own
+# agent, built from the template at run time: its own folder, session, history and daily cap, so one stranger
+# never reads another's chat. The relay keeps the lead list (state leads.json) and the leads CSV; the agent only
+# writes its own home/lead.json, which the relay copies into the CSV after each turn.
+
+LEAD_FIELDS = ("date", "number", "name", "building", "stage", "first_message", "updated")
+_leads_lock = threading.Lock()
+
+
+def lead_words(text):
+    """'Hi Daniel, I came from…' -> 'hi daniel i came from': a match survives case, commas and extra spaces."""
+    return " ".join(re.findall(r"\w+", (text or "").casefold()))
+
+
+def leads(change=None):
+    """{chat jid: {"agent", "number", "at"}}; change(data) edits it under the lock."""
+    with _leads_lock:
+        data = load_state("leads.json") or {}
+        if change:
+            change(data)
+            write(st("leads.json"), json.dumps(data, indent=1))
+        return data
+
+
+def lead_number(chat):
+    """The phone digits of a direct chat (a LID mapped to its phone when the bridge knows it)."""
+    user = jid_user(chat)
+    if chat.endswith("@lid"):
+        try:
+            c = db("whatsapp.db")
+            row = c.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (user,)).fetchone()
+            c.close()
+        except sqlite3.Error:
+            row = None
+        user = jid_user(row[0]) if row else user
+    return user
+
+
+def lead_agent(t, chat, number):
+    """The lead's own agent: the template's settings, its own folder, the template's RULES.md."""
+    d = os.path.join(t["dir"], "leads", number)
+    os.makedirs(os.path.join(d, "home"), mode=0o700, exist_ok=True)  # flag() and the run need the folder at once
+    return dict(t, jid=chat, name=f"{t['name']}-{number}", lead_of=t["name"], dir=d, home=os.path.join(d, "home"),
+                rules=t["rules"] or os.path.join(t["dir"], "RULES.md"), inbox=False, checkins=False, self_per_day=0)
+
+
+def lead_load():
+    """At start: the leads claimed before become agents again (a template no longer in the config: skipped)."""
+    for chat, rec in leads().items():
+        t = next((x for x in agents(CFG) if x["lead_prefix"] and x["name"] == rec.get("agent")), None)
+        if t and not by_jid(chat) and re.fullmatch(r"\d{5,25}", str(rec.get("number", ""))):
+            CFG["agents"].append(lead_agent(t, chat, rec["number"]))
+
+
+def lead_cell(v):
+    v = " ".join(str(v or "").split())[:200]
+    return "'" + v if v[:1] in ("=", "+", "-", "@") else v  # a spreadsheet never runs a cell as a formula
+
+
+def lead_row(t, number, **fields):
+    """Add or update the lead's row in the template's leads CSV (one row per number). Atomic replace."""
+    path = os.path.realpath(t["leads_csv"] or os.path.join(t["dir"], "leads.csv"))
+    with open(os.open(st("leads-csv.lock"), os.O_WRONLY | os.O_CREAT, 0o600)) as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(path, newline="", encoding="utf-8") as h:
+                rows = list(csv.DictReader(h))
+        except FileNotFoundError:
+            rows = []
+        row = next((r for r in rows if r.get("number") == number), None)
+        if row is None:
+            row = {"date": f"{agent_now(t):%Y-%m-%d}", "number": number}
+            rows.append(row)
+        row.update({k: lead_cell(v) for k, v in fields.items() if k in LEAD_FIELDS[2:-1]})
+        row["updated"] = f"{agent_now(t):%Y-%m-%d %H:%M}"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", newline="", encoding="utf-8") as h:
+            w = csv.DictWriter(h, fieldnames=LEAD_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, path)
+
+
+def lead_sync(a):
+    """After a lead's turn: its home/lead.json (name, building, stage) into the CSV. Bad or missing: nothing."""
+    t = next((x for x in agents(CFG) if x["name"] == a["lead_of"]), None)
+    try:
+        with open(os.path.join(a["home"], "lead.json"), encoding="utf-8") as h:
+            data = json.loads(h.read(4000))
+    except (OSError, ValueError):
+        return
+    if t and isinstance(data, dict):
+        try:
+            lead_row(t, lead_number(a["jid"]), **{k: data[k] for k in ("name", "building", "stage")
+                                                  if isinstance(data.get(k), str)})
+        except OSError as e:
+            print(f"lead csv {a['name']}: {e}", flush=True)
+
+
+def lead_claim(chat, content, media_type):
+    """An unknown direct chat whose first text starts with a lead agent's prefix -> that lead's new agent.
+    Anything else -> None (ignored, as before)."""
+    if media_type or not chat.endswith(("@s.whatsapp.net", "@lid")):
+        return None
+    words = lead_words(content)
+    t = next((x for x in agents(CFG) if x["lead_prefix"] and x["live"] and flag(x, "paused") is None
+              and words.startswith(lead_words(x["lead_prefix"]))), None)
+    if not t:
+        return None
+    number = lead_number(chat)
+    known = {jid_user(OWNER), jid_user(own_jid())} | {jid_user(x["jid"]) for x in agents(CFG) if x["jid"]}
+    if not re.fullmatch(r"\d{5,25}", number) or number in known:
+        return None  # never a second agent for the owner, the bot or a contact (e.g. one that wrote from a LID)
+    today = f"{agent_now(t):%Y-%m-%d}"
+    if sum(r.get("agent") == t["name"] and str(r.get("at", "")).startswith(today)
+           for r in leads().values()) >= t["leads_per_day"]:
+        if flag(t, "leads-told") != today:
+            flag(t, "leads-told", today)
+            agent_note(t["name"], f"Lead limit reached ({t['leads_per_day']} new leads today). New ones get no "
+                                  f"answer today; the first one over the limit: +{number}.")
+        return None
+    leads(lambda d: d.setdefault(chat, {"agent": t["name"], "number": number, "at": f"{agent_now(t):%Y-%m-%d %H:%M}"}))
+    a = lead_agent(t, chat, number)
+    CFG["agents"].append(a)
+    try:
+        c = db("messages.db")
+        row = c.execute("SELECT name FROM chats WHERE jid = ?", (chat,)).fetchone()
+        c.close()
+    except sqlite3.Error:
+        row = None
+    name = lead_cell(row[0]) if row and row[0] and jid_user(row[0]) != number else ""
+    try:
+        lead_row(t, number, name=name, first_message=content)
+    except OSError as e:
+        print(f"lead csv {a['name']}: {e}", flush=True)
+    agent_note(t["name"], f"New lead +{number}{f' ({name})' if name else ''}: {content[:160]}")
+    return a
+
+
 def route(msg_id, chat, sender, content, media_type):
-    a = None if chat == OWNER else by_jid(chat)
+    a = None if chat == OWNER else by_jid(chat) or lead_claim(chat, content, media_type)
     if chat != OWNER and (not a or not a["live"] or flag(a, "paused") is not None):
         return  # unknown chats are ignored: never counted, never reported
     if msg_id not in RESUMED and msg_id not in LIMIT_RESUMED and not allowed(chat):  # a re-run was counted once
@@ -5395,7 +5566,9 @@ def risk_lines(cfg):
         unres = a["unrestricted"]
         web = [t for t in a["tools"] if t in OPT_TOOLS]
         lvl = "HIGH" if unres or a["extra_mcp_config"] else ("MED" if a["trust"] == "reply" or web else "LOW")
-        kind = "group" if a["jid"].endswith("@g.us") else "contact"
+        kind = ("group" if a["jid"].endswith("@g.us") else
+                f"LEAD agent (answers up to {a['leads_per_day']} NEW numbers a day whose first text starts with "
+                f"'{a['lead_prefix']}')" if a["lead_prefix"] else "contact")
         out.append((lvl, f"agent {a['name']}",
                     f"{kind}, {'LIVE' if a['live'] else 'not live'}, trust={a['trust']} "
                     f"({'answers directly' if a['trust'] == 'reply' else 'every reply waits for your OK'}), "
@@ -5503,6 +5676,7 @@ def main(argv):
         print("Config errors, not starting:\n  " + "\n  ".join(err) + "\nRun: python3 relay.py check")
         return 1
     setup(cfg)
+    lead_load()
     keep_awake()
     battery_warning()
     OWN[0] = bot_is_owner()
