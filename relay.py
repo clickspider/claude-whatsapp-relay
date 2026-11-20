@@ -31,6 +31,12 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --effort; "" = the
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 JID_RE = re.compile(r"^\d{5,25}@(s\.whatsapp\.net|g\.us|lid)$")
 LEAD_PREFIX_RE = re.compile(r"^[\w ,.!?'&:-]{10,80}$")  # #242: plain text only, safe as a TOML string and a poll line
+LEAD_PREFIX_ERR = "lead_prefix must be 10-80 letters, digits, spaces or ,.!?'&:- and at least 3 words"
+
+
+def lead_prefix_ok(p):
+    """A safe prefix that cannot match everyone: plain text and at least 3 words (#242 review F3)."""
+    return bool(LEAD_PREFIX_RE.match(str(p))) and len(re.findall(r"\w+", str(p))) >= 3
 NAME_RE = re.compile(r"^[a-z]+$")  # owner commands are /<name>
 RESERVED_NAMES = ("new", "stop", "publish", "threads")  # owner command words: an agent of that name hides them
 UNTRUSTED_OPEN, UNTRUSTED_CLOSE = "<<<UNTRUSTED", "UNTRUSTED>>>"
@@ -257,8 +263,8 @@ def validate(cfg):
         if a["lead_prefix"]:  # #242: a lead agent answers NEW numbers, so it has no chat of its own
             if a["jid"]:
                 err.append(f'agent {n}: a lead agent (lead_prefix) has jid = "": it answers new numbers, not one chat.')
-            if not LEAD_PREFIX_RE.match(str(a["lead_prefix"])):
-                err.append(f"agent {n}: lead_prefix must be 10-80 letters, digits, spaces or ,.!?'&:-")
+            if not lead_prefix_ok(a["lead_prefix"]):
+                err.append(f"agent {n}: {LEAD_PREFIX_ERR}")
             if a["trigger"] != "all" or a["inbox"] or a["checkins"] or a["self_per_day"]:
                 err.append(f"agent {n}: a lead agent needs trigger = \"all\" and no inbox, checkins or self_per_day.")
             v = a["leads_per_day"]
@@ -2703,6 +2709,7 @@ def parse_contact(line):
     f["jid"] = "" if num.lower() == CONTACT_LEAD else num if "@" in num else num + "@s.whatsapp.net"
     if not f["jid"]:
         f["inbox"] = False  # a lead agent has no chat to send inbox notes to
+        f["use_owner_voice"] = False  # a public agent: the owner's voice.md stays out of its prompt (#242 F4)
     kv, note, err = parse_keys(parts[2:])
     f.update(kv)
     return f, note, err
@@ -2739,9 +2746,11 @@ def check_contact(f, cfg):
     if f.get("lead_prefix") or not jid:  # #242: a lead agent: 'lead' instead of the phone, and a prefix
         if jid or not f.get("lead_prefix"):
             err.append(f"a lead agent needs '{CONTACT_LEAD}' instead of the phone, and lead_prefix=<text>")
+        if f.get("trigger", "all") != "all" or f.get("inbox") or f.get("self_per_day"):
+            err.append("a lead agent needs trigger=all and no inbox or self_per_day")
     elif not CONTACT_JID_RE.match(jid):
         err.append(f"'{jid}' is not a phone number with country code (e.g. 972501234567)")
-    elif jid == cfg["owner"]["jid"] or any(a["jid"] == jid for a in agents(cfg)):
+    elif jid == cfg["owner"]["jid"] or any(a["jid"] == jid and not a.get("lead_of") for a in agents(cfg)):
         err.append(f"{jid} is already the owner or an agent")
     for k in ("trust", "trigger"):
         if k not in f:
@@ -2764,8 +2773,8 @@ def check_values(f):
     for k, (lo, hi) in CONTACT_INT.items():
         if k in f and (not isinstance(f[k], int) or isinstance(f[k], bool) or not lo <= f[k] <= hi):
             err.append(f"{k} must be a whole number {lo}-{hi}")
-    if "lead_prefix" in f and not LEAD_PREFIX_RE.match(str(f["lead_prefix"])):
-        err.append("lead_prefix must be 10-80 letters, digits, spaces or ,.!?'&:-")
+    if "lead_prefix" in f and not lead_prefix_ok(f["lead_prefix"]):
+        err.append(LEAD_PREFIX_ERR)
     if "timezone" in f:
         try:
             if not CONTACT_TZ_RE.match(str(f["timezone"])):
@@ -3621,6 +3630,8 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
 def owner_command(name, arg):
     jid, a = by_name(name)
     p, low = CFG["prompts"], arg.strip().lower()
+    if a and a.get("lead_prefix") and low not in ("pause", "resume", "status"):  # no chat of its own (#242 F8)
+        return send_text(OWNER, f"{name} is a lead agent: only /{name} pause, resume or status.")
     if low == "ok":
         draft = flag(a, "pending")
         if not draft:
@@ -4348,8 +4359,9 @@ def lead_agent(t, chat, number):
     """The lead's own agent: the template's settings, its own folder, the template's RULES.md."""
     d = os.path.join(t["dir"], "leads", number)
     os.makedirs(os.path.join(d, "home"), mode=0o700, exist_ok=True)  # flag() and the run need the folder at once
-    return dict(t, jid=chat, name=f"{t['name']}-{number}", lead_of=t["name"], dir=d, home=os.path.join(d, "home"),
-                rules=t["rules"] or os.path.join(t["dir"], "RULES.md"), inbox=False, checkins=False, self_per_day=0)
+    return dict(t, jid=chat, name=f"{t['name']}-{number}", lead_of=t["name"], lead_number=number, lead_prefix="",
+                dir=d, home=os.path.join(d, "home"), rules=t["rules"] or os.path.join(t["dir"], "RULES.md"),
+                inbox=False, checkins=False, self_per_day=0)
 
 
 def lead_load():
@@ -4372,9 +4384,13 @@ def lead_row(t, number, **fields):
         fcntl.flock(lk, fcntl.LOCK_EX)
         try:
             with open(path, newline="", encoding="utf-8") as h:
-                rows = list(csv.DictReader(h))
+                r = csv.DictReader(h)
+                rows, head = list(r), list(r.fieldnames or [])
         except FileNotFoundError:
-            rows = []
+            rows, head = [], []
+        if head and "number" not in head:  # e.g. saved with ';' or renamed: never blank the owner's rows (#242 F2)
+            raise OSError(f"{path}: the header has no 'number' column, so nothing was written")
+        head += [f for f in LEAD_FIELDS if f not in head]  # the owner's own columns stay
         row = next((r for r in rows if r.get("number") == number), None)
         if row is None:
             row = {"date": f"{agent_now(t):%Y-%m-%d}", "number": number}
@@ -4384,7 +4400,7 @@ def lead_row(t, number, **fields):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", newline="", encoding="utf-8") as h:
-            w = csv.DictWriter(h, fieldnames=LEAD_FIELDS, extrasaction="ignore")
+            w = csv.DictWriter(h, fieldnames=head, restval="", extrasaction="ignore")
             w.writeheader()
             w.writerows(rows)
         os.replace(tmp, path)
@@ -4400,10 +4416,11 @@ def lead_sync(a):
         return
     if t and isinstance(data, dict):
         try:
-            lead_row(t, lead_number(a["jid"]), **{k: data[k] for k in ("name", "building", "stage")
-                                                  if isinstance(data.get(k), str)})
+            lead_row(t, a.get("lead_number") or lead_number(a["jid"]),
+                     **{k: data[k] for k in ("name", "building", "stage") if isinstance(data.get(k), str)})
         except OSError as e:
             print(f"lead csv {a['name']}: {e}", flush=True)
+            agent_note(t["name"], f"Leads CSV not updated for {a['name']}: {e}")
 
 
 def lead_claim(chat, content, media_type):
@@ -4442,13 +4459,16 @@ def lead_claim(chat, content, media_type):
         lead_row(t, number, name=name, first_message=content)
     except OSError as e:
         print(f"lead csv {a['name']}: {e}", flush=True)
+        agent_note(t["name"], f"Leads CSV not updated for {a['name']}: {e}")
     agent_note(t["name"], f"New lead +{number}{f' ({name})' if name else ''}: {content[:160]}")
     return a
 
 
 def route(msg_id, chat, sender, content, media_type):
     a = None if chat == OWNER else by_jid(chat) or lead_claim(chat, content, media_type)
-    if chat != OWNER and (not a or not a["live"] or flag(a, "paused") is not None):
+    tpl = a and a.get("lead_of") and by_name(a["lead_of"])[1]  # pausing the template pauses its leads (#242 F1)
+    if chat != OWNER and (not a or not a["live"] or flag(a, "paused") is not None
+                          or (a.get("lead_of") and (not tpl or flag(tpl, "paused") is not None))):
         return  # unknown chats are ignored: never counted, never reported
     if msg_id not in RESUMED and msg_id not in LIMIT_RESUMED and not allowed(chat):  # a re-run was counted once
         if chat not in _limit_noted:  # tell the owner once per chat per limit window
@@ -5676,7 +5696,12 @@ def main(argv):
         print("Config errors, not starting:\n  " + "\n  ".join(err) + "\nRun: python3 relay.py check")
         return 1
     setup(cfg)
-    lead_load()
+    try:
+        lead_load()
+    except Exception as e:  # a bad leads.json never stops the relay (#242 F10)
+        print(f"lead_load: {e}", flush=True)
+        with contextlib.suppress(Exception):
+            send_text(OWNER, f"Leads were not loaded at start: {e}")
     keep_awake()
     battery_warning()
     OWN[0] = bot_is_owner()

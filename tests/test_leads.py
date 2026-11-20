@@ -42,7 +42,8 @@ class Leads(unittest.TestCase):
     def patch(self, **kw):
         def no_db(name):
             raise relay.sqlite3.Error("no bridge in tests")
-        return Patch(CFG=self.cfg, OWNER="15551234567@s.whatsapp.net", db=no_db, own_jid=lambda: "972557124198@s.whatsapp.net",
+        kw.setdefault("db", no_db)
+        return Patch(CFG=self.cfg, OWNER="15551234567@s.whatsapp.net", own_jid=lambda: "972557124198@s.whatsapp.net",
                      agent_note=lambda n, t, dry=False: self.notes.append((n, t)),
                      enqueue_job=lambda key, fn, msg_id: self.jobs.append(key), **kw)
 
@@ -144,6 +145,116 @@ class Leads(unittest.TestCase):
             hob = [a for a in relay.agents(new) if a["name"] == "hob"]
             self.assertEqual((len(hob), hob[0]["lead_prefix"], hob[0]["jid"]), (1, PREFIX, ""))
             self.assertEqual(relay.validate(new)[0], [])
+
+    def fake_db(self, lid_map=(), chats=()):
+        def db(name):
+            c = relay.sqlite3.connect(":memory:")
+            c.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT, pn TEXT)")
+            c.execute("CREATE TABLE chats (jid TEXT, name TEXT)")
+            c.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", lid_map)
+            c.executemany("INSERT INTO chats VALUES (?, ?)", chats)
+            return c
+        return db
+
+    # ---- review round 1 (F1-F10) ----
+    def test_F1_paused_template_stops_new_and_old_leads_and_no_nesting(self):
+        with self.patch():
+            a = relay.lead_claim("31611111111@s.whatsapp.net", PREFIX, "")
+            self.assertEqual(a["lead_prefix"], "")  # a lead is never a template
+            hob = relay.by_name("hob")[1]
+            relay.flag(hob, "paused", "yes")
+            self.assertIsNone(relay.lead_claim("31622222222@s.whatsapp.net", PREFIX, ""))
+            relay.route("m1", "31611111111@s.whatsapp.net", "31611111111", "still there?", "")
+            self.assertEqual(self.jobs, [])
+            relay.flag(hob, "paused", "")
+            relay.route("m2", "31611111111@s.whatsapp.net", "31611111111", "still there?", "")
+            self.assertEqual(self.jobs, ["hob-31611111111"])
+            b = relay.lead_claim("31622222222@s.whatsapp.net", PREFIX, "")
+            self.assertTrue(b["dir"].endswith("/agents/hob/leads/31622222222"))
+
+    def test_owner_and_a_contact_writing_from_a_lid_are_never_claimed(self):
+        db = self.fake_db(lid_map=[("111222333444555", "972501234567@s.whatsapp.net")])
+        with self.patch(db=db):
+            self.assertIsNone(relay.lead_claim("15551234567@s.whatsapp.net", PREFIX, ""))  # the owner
+            self.assertIsNone(relay.lead_claim("111222333444555@lid", PREFIX, ""))          # bob via a LID
+            self.assertIsNone(relay.lead_claim("abc@s.whatsapp.net", PREFIX, ""))           # not digits
+            a = relay.lead_claim("999888777666555@lid", PREFIX, "")                         # unmapped LID: a lead
+            self.assertEqual(a["lead_number"], "999888777666555")
+
+    def test_F3_punctuation_or_short_prefix_is_refused(self):
+        for bad in ("----------", "hello there", "!!!! ok ok"):
+            cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace(f'lead_prefix = "{PREFIX}"', f'lead_prefix = "{bad}"')))
+            self.assertTrue(any("lead_prefix" in e for e in relay.validate(cfg)[0]), bad)
+            self.assertTrue(relay.check_values({"lead_prefix": bad}), bad)
+
+    def test_template_with_trigger_or_checkins_is_refused(self):
+        for word in ('trigger = "listen"', "checkins = true", "self_per_day = 2"):
+            cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace("leads_per_day = 2", "leads_per_day = 2\n" + word)))
+            self.assertTrue(any("lead agent needs trigger" in e for e in relay.validate(cfg)[0]), word)
+
+    def test_F2_csv_keeps_owner_columns_and_refuses_a_file_without_number(self):
+        path = os.path.join(self.tmp.name, "agents", "hob", "leads.csv")
+        with open(path, "w", newline="") as h:
+            h.write("date,number,name,notes\n2026-11-19,31600000009,Old,CALL HER MONDAY\n")
+        with self.patch():
+            relay.lead_claim("31611111111@s.whatsapp.net", PREFIX, "")
+            rows = self.csv_rows()
+            self.assertEqual((rows[0]["notes"], rows[0]["name"], rows[1]["number"]), ("CALL HER MONDAY", "Old", "31611111111"))
+            with open(path, "w", newline="") as h:
+                h.write("date;number;name\n2026-11-19;31600000009;Old\n")
+            relay.lead_claim("31622222222@s.whatsapp.net", PREFIX, "")
+            with open(path) as h:
+                self.assertEqual(h.read(), "date;number;name\n2026-11-19;31600000009;Old\n")  # untouched
+            self.assertTrue(any("Leads CSV not updated" in t for _, t in self.notes))
+
+    def test_contact_turn_writes_lead_json_into_csv_with_the_claimed_number(self):
+        sent = []
+        with self.patch():
+            a = relay.lead_claim("999888777666555@lid", PREFIX, "")
+
+            def run(agent, prompt):
+                with open(os.path.join(agent["home"], "lead.json"), "w") as f:
+                    json.dump({"name": "Noa", "building": "notes app", "stage": "idea"}, f)
+                return "hey"
+            later = self.fake_db(lid_map=[("999888777666555", "31611111111@s.whatsapp.net")])
+            with Patch(db=later, member=lambda a, s: "", media_text=lambda *x: x[3], log_thread=lambda *x, **k: None,
+                       resume_note=lambda m: "", run_agent=run, mark_sending=lambda *m: None,
+                       deliver=lambda *x, **k: sent.append(x)):
+                relay.contact_turn(a["jid"], a, "m1", "I build a notes app", "")
+        rows = self.csv_rows()
+        self.assertEqual(len(rows), 1)  # F6: no second row when the LID gets mapped later
+        self.assertEqual((rows[0]["number"], rows[0]["name"], rows[0]["building"]), ("999888777666555", "Noa", "notes app"))
+        self.assertEqual(len(sent), 1)
+
+    def test_lead_load_skips_a_template_that_left_the_config(self):
+        with self.patch():
+            relay.lead_claim("31611111111@s.whatsapp.net", PREFIX, "")
+        cfg = relay.load_config(write_cfg(self.tmp.name, HOB.split("[[agent]]")[0] + "[[agent]]" + HOB.split("[[agent]]")[2]))
+        cfg["paths"]["state_dir"] = self.tmp.name
+        with Patch(CFG=cfg):
+            relay.lead_load()
+            self.assertIsNone(relay.by_jid("31611111111@s.whatsapp.net"))
+
+    def test_F8_template_owner_commands_only_pause_resume_status(self):
+        sent = []
+        with self.patch(send_text=lambda c, t, quote=None: sent.append((c, t))):
+            for arg in ("ok", "intro", "hello there"):
+                relay.owner_command("hob", arg)
+            relay.owner_command("hob", "pause")
+        self.assertTrue(all(c == "15551234567@s.whatsapp.net" for c, _ in sent))
+        self.assertEqual(sum("lead agent" in t for _, t in sent), 3)
+        self.assertIn("paused", sent[-1][1])
+
+    def test_F7_F9_contact_checks(self):
+        with self.patch():
+            relay.lead_claim("31611111111@s.whatsapp.net", PREFIX, "")
+            for extra in ("trigger=listen", "inbox=true", "self_per_day=3"):
+                f, _, err = relay.parse_contact(f"hab | lead | lead_prefix={PREFIX} | {extra}")
+                self.assertTrue(any("trigger=all" in e for e in err + relay.check_contact(f, self.cfg)), extra)
+            f, _, _ = relay.parse_contact(f"hab | lead | lead_prefix={PREFIX}")
+            self.assertFalse(f["use_owner_voice"])  # F4: voice.md stays out of a public prompt
+            f, _, err = relay.parse_contact("noa | +31 6 1111 1111")
+            self.assertFalse([e for e in err + relay.check_contact(f, self.cfg) if "already" in e])  # F9
 
 
 if __name__ == "__main__":
