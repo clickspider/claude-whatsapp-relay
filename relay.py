@@ -39,18 +39,18 @@ def lead_prefix_ok(p):
     return bool(LEAD_PREFIX_RE.match(str(p))) and len(re.findall(r"\w+", str(p))) >= 3
 
 
-LEAD_ALSO_ERR = "lead_also must be 10-80 letters, digits, spaces or ,.!?'&:-, with 10+ letters or digits"
+LEAD_ALSO_ERR = "lead_also must be 10-80 letters, digits, spaces or ,.!?'&:-, at least 3 words and 10+ letters or digits"
 
 
 def lead_also_ok(p):
     """A phrase that may stand anywhere in a free first text (#242, Omer 21 Nov): plain text, 10+ letters/digits."""
-    return bool(LEAD_PREFIX_RE.match(str(p))) and len(lead_compact(p)) >= 10
+    return lead_prefix_ok(p) and len(lead_compact(p)) >= 10  # 3+ words like the prefix (#242 r2 F3)
 
 
 def lead_compact(text):
     """'Hi, House of Builders!' -> 'hihouseofbuilders': letters and digits only, so a phrase still matches when
     a language glues a letter to it (Hebrew 'בhouse of builders'), in a domain ('houseofbuilders.nl') or a tag."""
-    return "".join(re.findall(r"\w+", (text or "").casefold()))
+    return "".join(re.findall(r"\w+", str(text or "").casefold()))
 NAME_RE = re.compile(r"^[a-z]+$")  # owner commands are /<name>
 RESERVED_NAMES = ("new", "stop", "publish", "threads")  # owner command words: an agent of that name hides them
 UNTRUSTED_OPEN, UNTRUSTED_CLOSE = "<<<UNTRUSTED", "UNTRUSTED>>>"
@@ -2766,6 +2766,8 @@ def check_contact(f, cfg):
             err.append(f"a lead agent needs '{CONTACT_LEAD}' instead of the phone, and lead_prefix=<text>")
         if f.get("trigger", "all") != "all" or f.get("inbox") or f.get("self_per_day"):
             err.append("a lead agent needs trigger=all and no inbox or self_per_day")
+    elif f.get("lead_also"):
+        err.append("lead_also works only on a lead agent ('lead' instead of the phone, and lead_prefix)")
     elif not CONTACT_JID_RE.match(jid):
         err.append(f"'{jid}' is not a phone number with country code (e.g. 972501234567)")
     elif jid == cfg["owner"]["jid"] or any(a["jid"] == jid and not a.get("lead_of") for a in agents(cfg)):
@@ -3011,6 +3013,8 @@ def config_now(name, changes, cfg, text):
     a = next((x for x in agents(cfg) if x["name"] == name), None) if NAME_RE.match(name) else None
     if not a:
         return err + [f"there is no agent '{name}'"], None, {}
+    if changes.get("lead_also") and not changes.get("lead_prefix", a["lead_prefix"]):
+        err.append("lead_also works only on a lead agent (with lead_prefix)")
     raw = next((x for x in tomllib.loads(text).get("agent", []) if x.get("name") == name), {})
     return err, a, {k: raw.get(k) for k in changes}
 
@@ -4444,8 +4448,8 @@ def lead_sync(a):
 
 
 def lead_claim(chat, content, media_type):
-    """An unknown direct chat whose first text starts with a lead agent's prefix, or holds its lead_also phrase
-    anywhere (free text, any language), -> that lead's new agent.
+    """A text from a chat that is no agent yet (and that the owner never wrote in) that starts with a lead agent's
+    prefix, or holds its lead_also phrase anywhere (free text, any language) -> that lead's new agent.
     Anything else -> None (ignored, as before)."""
     if media_type or not chat.endswith(("@s.whatsapp.net", "@lid")):
         return None
@@ -4453,13 +4457,21 @@ def lead_claim(chat, content, media_type):
     whole = lead_compact(content)
     t = next((x for x in agents(CFG) if x["lead_prefix"] and x["live"] and flag(x, "paused") is None
               and (words.startswith(lead_words(x["lead_prefix"]))
-                   or (x["lead_also"] and lead_compact(x["lead_also"]) in whole))), None)
+                   or (len(lead_compact(x["lead_also"])) >= 10 and lead_compact(x["lead_also"]) in whole))), None)
     if not t:
         return None
     number = lead_number(chat)
     known = {jid_user(OWNER), jid_user(own_jid())} | {jid_user(x["jid"]) for x in agents(CFG) if x["jid"]}
     if not re.fullmatch(r"\d{5,25}", number) or number in known:
         return None  # never a second agent for the owner, the bot or a contact (e.g. one that wrote from a LID)
+    try:  # #242 r2 F1: a chat the owner already wrote in is a person he knows, never a public lead (its history
+        c = db("messages.db")  # would go into the lead's prompt). ponytail: unreadable db = claim, as before.
+        mine = c.execute("SELECT 1 FROM messages WHERE chat_jid = ? AND is_from_me LIMIT 1", (chat,)).fetchone()
+        c.close()
+    except sqlite3.Error:
+        mine = None
+    if mine:
+        return None
     today = f"{agent_now(t):%Y-%m-%d}"
     if sum(r.get("agent") == t["name"] and str(r.get("at", "")).startswith(today)
            for r in leads().values()) >= t["leads_per_day"]:
@@ -5611,7 +5623,8 @@ def risk_lines(cfg):
         lvl = "HIGH" if unres or a["extra_mcp_config"] else ("MED" if a["trust"] == "reply" or web else "LOW")
         kind = ("group" if a["jid"].endswith("@g.us") else
                 f"LEAD agent (answers up to {a['leads_per_day']} NEW numbers a day whose first text starts with "
-                f"'{a['lead_prefix']}')" if a["lead_prefix"] else "contact")
+                f"'{a['lead_prefix']}'" + (f" or holds '{a['lead_also']}' anywhere" if a["lead_also"] else "") + ")"
+                if a["lead_prefix"] else "contact")
         out.append((lvl, f"agent {a['name']}",
                     f"{kind}, {'LIVE' if a['live'] else 'not live'}, trust={a['trust']} "
                     f"({'answers directly' if a['trust'] == 'reply' else 'every reply waits for your OK'}), "

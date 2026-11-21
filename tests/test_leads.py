@@ -257,10 +257,6 @@ class Leads(unittest.TestCase):
             self.assertFalse([e for e in err + relay.check_contact(f, self.cfg) if "already" in e])  # F9
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LeadAlso(unittest.TestCase):
     """#242 (Omer, 21 Nov 2026): a free first text that names the group anywhere, in any language, is a lead too."""
     tearDown, patch = Leads.tearDown, Leads.patch
@@ -287,11 +283,37 @@ class LeadAlso(unittest.TestCase):
             self.assertEqual((a["lead_prefix"], a["lead_also"]), ("", ""))  # a lead is never a template
 
     def test_lead_also_is_checked(self):
-        for bad in ('lead_also = "hob"', 'lead_also = "house\\"of builders"'):
+        for bad in ('lead_also = "hob"', 'lead_also = "house\\"of builders"', 'lead_also = "a - b - c - d - e"',
+                    'lead_also = "information"', 'lead_also = 12345678901'):
             cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace("leads_per_day = 2", bad)))
             self.assertTrue(any("lead_also" in e for e in relay.validate(cfg)[0]), bad)
         cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace(f'lead_prefix = "{PREFIX}"\n', "").replace("leads_per_day = 2", 'lead_also = "house of builders"')))
         self.assertTrue(any("only on a lead agent" in e for e in relay.validate(cfg)[0]))
         self.assertTrue(relay.check_values({"lead_also": "hi"}))
+        self.assertTrue(relay.check_values({"lead_also": "information"}))  # r2 F3: 3+ words, like the prefix
         self.assertEqual(relay.check_values({"lead_also": "house of builders"}), [])
         self.assertEqual(relay.parse_keys(["lead_also=house of builders"])[0], {"lead_also": "house of builders"})
+
+    def test_r2_F1_a_chat_the_owner_wrote_in_is_never_claimed(self):
+        path = os.path.join(self.tmp.name, "messages.db")
+        c = relay.sqlite3.connect(path)
+        c.execute("CREATE TABLE messages (chat_jid TEXT, is_from_me BOOLEAN)")
+        c.execute("INSERT INTO messages VALUES ('31611111111@s.whatsapp.net', 1)")
+        c.execute("INSERT INTO messages VALUES ('31622222222@s.whatsapp.net', 0)")
+        c.commit(); c.close()
+        with self.patch(db=lambda name: relay.sqlite3.connect(path)):
+            self.assertIsNone(relay.lead_claim("31611111111@s.whatsapp.net", "how is the house of builders thing?", ""))
+            self.assertIsNone(relay.lead_claim("31611111111@s.whatsapp.net", PREFIX, ""))
+            self.assertIsNotNone(relay.lead_claim("31622222222@s.whatsapp.net", "house of builders sounds great", ""))
+
+    def test_r2_F4_lead_also_on_a_normal_agent_is_refused_before_the_poll(self):
+        err, _, _ = relay.config_now("bob", {"lead_also": "house of builders"}, self.cfg, relay.read(self.conf))
+        self.assertTrue(any("only on a lead agent" in e for e in err))
+        err, _, _ = relay.config_now("hob", {"lead_also": "house of builders"}, self.cfg, relay.read(self.conf))
+        self.assertEqual(err, [])
+        f, _, e = relay.parse_contact("noa | +31 6 1111 1111 | lead_also=house of builders")
+        self.assertTrue(any("only on a lead agent" in x for x in e + relay.check_contact(f, self.cfg)))
+
+
+if __name__ == "__main__":
+    unittest.main()
