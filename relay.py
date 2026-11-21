@@ -3445,7 +3445,7 @@ WORK_REPORT_RE = re.compile(  # #242 (Tom, 21 Nov 2026): "I wrote the lead file 
     r"|\b(?:sent|wrote|here(?:'s| is))\b.*\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*[*_]*\s*$",
     re.I)  # r4 F1: the last branch needs sent/wrote/here is, so "Please send Oma this message:" stays
 BARE_HEADER_RE = re.compile(  # r5 N3: only header shapes ("Here is my reply:", "... sent this reply:"), never any line
-    r"(?:^\W*here(?:'s| is)\b|\b(?:this|my|the following) (?:reply|answer|message)\s*)[^:]*:\s*[*_]*\s*$", re.I)
+    r"(?:^\W*here(?:'s| is)\b|\b(?:this|my|the following) (?:reply|answer|message)\s*(?=:))[^:]*:\s*[*_]*\s*$", re.I)
 
 
 def work_report(line):

@@ -114,13 +114,16 @@ class Media(unittest.TestCase):
 
     def test_r5_N3_report_line_leading_into_content_is_a_draft(self):
         for out in ("Sent the reply to the school, they answered:\nNo trips on Friday.",
-                    "I wrote the reply to the venue like this:\nWe confirm 41 guests."):
+                    "I wrote the reply to the venue like this:\nWe confirm 41 guests.",
+                    "I sent my reply to the school, they answered:\nNo trips on Friday.",  # r6 R1
+                    "Sent my answer to the bank, their reply:\nThe loan is approved."):
             notes, sent, imgs = self.run_deliver(self.A, out)
             self.assertEqual([c for c, _ in sent], ["15551234567@s.whatsapp.net"], out)  # owner draft only
             self.assertIn("NOT in this draft", sent[0][1])
 
     def test_r5_headers_still_cut_clean(self):
-        for out, body in (("Here is my reply:\nשלום יעקב", "שלום יעקב"), ("Done. Sent this reply:\nhey", "hey")):
+        for out, body in (("Here is my reply:\nשלום יעקב", "שלום יעקב"), ("Done. Sent this reply:\nhey", "hey"),
+                          ("Here is the reply from the bank:\nhey", "hey"), ("Here's what I sent:\nhey", "hey")):  # r6 P3
             _, sent, _ = self.run_deliver(self.A, out)
             self.assertEqual(sent, [("31627565678@s.whatsapp.net", body)], out)
 
