@@ -4469,7 +4469,8 @@ def lead_claim(chat, content, media_type):
         mine = c.execute("SELECT 1 FROM messages WHERE chat_jid IN (?, ?) AND is_from_me LIMIT 1",
                          (chat, f"{number}@s.whatsapp.net")).fetchone()
         c.close()
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        print(f"lead_claim {chat}: no claim, messages.db unreadable: {e}", flush=True)  # r3 P4: never silent
         mine = True  # r3 R1: cannot check = no claim (fail closed); the person's next message tries again
     if mine:
         return None
