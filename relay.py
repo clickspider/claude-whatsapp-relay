@@ -1112,7 +1112,7 @@ def media_prompt(a):
         return ""
     return ("\nMEDIA: to send a file from your home folder, add one line per file: "
             + "; ".join(f"'@@{m}: <path in your home> | <caption>' for a {what}" for m, what in kinds)
-            + ". Nothing else can be sent. Never say a file is sent unless you added its line.")
+            + ". No other file can be sent. Never say a file is sent unless you added its line.")
 
 
 def react_prompt(cfg):
@@ -3346,7 +3346,7 @@ WORK_REPORT_RE = re.compile(  # #242 (Tom, 21 Nov 2026): "I wrote the lead file 
     r"^\s*(?:here(?:'s| is) (?:my|the) (?:reply|answer|message)\b"
     r"|(?:i(?:'ve| have)? |just )?(?:wrote|written|saved|updated|logged|sent|replied|answered)\b.*"
     r"\b(?:reply|answer|lead file|lead\.json|csv|rules\.md|home/|the chat)\b)"
-    r"|^\s*here(?:'s| is) what i sent\b"
+    r"|^\s*here(?:'s| is) what i sent\s*:?\s*$"
     r"|\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*[*_]*\s*$", re.I)
 
 
@@ -3502,9 +3502,16 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     m["NOTE"] += [f"held back from the chat (an English report in the message text): {p}" for p in cut]
     name, owner = a["name"], CFG["owner"]["name"]
     media, dropped = media_route(a, m)  # #242: a picture under @@FILE goes as a picture; a refused one is loud
-    if dropped:  # the text says "here are the pictures": never send it without them, also on an inbox turn
-        agent_note(name, f"NOT sent to {name}: {'; '.join(dropped)}. Its message is held for you, not sent.", dry)
-    held = ((m["HOLD"] or a["trust"] == "draft" or hold) and allow_hold) or bool(dropped)
+    if dropped:  # the text says "here are the pictures": NOTHING goes out, no draft (an ok would send the text
+        # without them, review r2 F1). The owner side gets all of it, to have the agent resend it right.
+        for note in m["NOTE"]:
+            agent_note(name, note, dry)
+        sending_text(refs, "")
+        return agent_note(name, f"NOTHING was sent to {name} (no text, no files): it may not send "
+                                f"{'; '.join(dropped)}. Held text: {body or '(none)'} | all its files: "
+                                f"{'; '.join(x for k in ('IMAGE', 'VIDEO', 'FILE') for x in m[k])}. "
+                                f"Have it resend with the right markers.", dry)
+    held = (m["HOLD"] or a["trust"] == "draft" or hold) and allow_hold
     if not held:  # a held draft is not reviewed yet: its reaction never goes out
         pick_react(OWNER if dry else jid, emoji)
     for note in m["NOTE"]:
@@ -3561,15 +3568,16 @@ MEDIA_FLAG = {"IMAGE": "images", "VIDEO": "videos", "FILE": "files"}
 
 
 def media_route(a, m):
-    """@@IMAGE/@@VIDEO/@@FILE lines -> ((images, videos, files), [refused, with why]). A marker the agent may not
-    use goes by its file type instead (a picture under @@FILE, files = false, images = true: a picture). A file
-    the agent may send in no way is refused, never silent."""
+    """@@IMAGE/@@VIDEO/@@FILE lines -> ((images, videos, files), [refused, with why]). A file goes by its type
+    when the agent may send that type (a .png under @@FILE goes as a picture), else by its marker. A file the
+    agent may send in no way is refused, never silent."""
     out, dropped = {"IMAGE": [], "VIDEO": [], "FILE": []}, []
     for marker in ("IMAGE", "VIDEO", "FILE"):
         for spec in m.get(marker, []):
             path = spec.partition("|")[0].strip().strip("'\"").lower()
-            kind = marker if a.get(MEDIA_FLAG[marker]) else next(  # its own kind first (its checks refuse loudly)
-                (k for k, ext in MEDIA_EXT.items() if path.endswith(ext)), marker)
+            typ = next((k for k, ext in MEDIA_EXT.items() if path.endswith(ext)), marker)
+            kind = typ if a.get(MEDIA_FLAG[typ]) else marker  # the file type first (r2 F2), else its own marker,
+            # whose checks refuse loudly as before. ponytail: order is IMAGE, VIDEO, FILE, not the line order.
             if a.get(MEDIA_FLAG[kind]):
                 out[kind].append(spec)
             else:

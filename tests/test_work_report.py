@@ -24,7 +24,8 @@ class WorkReport(unittest.TestCase):
             self.assertEqual(relay.split_report(text), (body, cut), text)
 
     def test_kept(self):
-        for text in ("I sent you the reply yesterday", "I sent the reply " + "x" * 200,  # r1 F2: you-guard, 200 cap
+        for text in ("Here's what I sent the venue: we confirm 41 guests on 12 July",  # r2 F5
+                     "I sent you the reply yesterday", "I sent the reply " + "x" * 200,  # r1 F2: you-guard, 200 cap
                      "I sent you the deck yesterday, did you see it?", "thanks Tom, sent this to daniel already",
                      "sent! 🙂", "how far along is it?", "I wrote a CRM for vets, its live",
                      "hey, this is Daniel's assistant. daniel reads everything here\nwhat are you building?"):
@@ -65,12 +66,23 @@ class Media(unittest.TestCase):
         self.assertEqual(sent, [("31627565678@s.whatsapp.net", "here they are")])
         self.assertFalse(notes)
 
-    def test_a_refused_file_holds_the_text_and_tells_the_owner_also_on_an_inbox_turn(self):
+    def test_a_refused_file_sends_nothing_and_tells_all_also_on_an_inbox_turn(self):
+        out = "here are the 3 pictures and the quote\n@@IMAGE: a.png\n@@FILE: c.png\n@@FILE: quote.pdf"
         for allow_hold in (True, False):
-            notes, sent, imgs = self.run_deliver(self.A, "here is the pdf\n@@FILE: quote.pdf", allow_hold)
-            self.assertEqual(imgs, [])
-            self.assertFalse(any(c == "31627565678@s.whatsapp.net" for c, _ in sent))  # nothing to Lara
-            self.assertTrue(any("NOT sent to lara" in n and "files = false" in n for n in notes))
+            notes, sent, imgs = self.run_deliver(self.A, out, allow_hold)
+            self.assertEqual((imgs, sent), ([], []))  # no text, no pictures, no draft to ok
+            n = next(n for n in notes if "NOTHING was sent to lara" in n)
+            for part in ("quote.pdf", "files = false", "a.png", "c.png", "here are the 3 pictures"):
+                self.assertIn(part, n)
+
+    def test_empty_body_with_a_refused_file_names_the_allowed_pictures_too(self):
+        notes, sent, imgs = self.run_deliver(self.A, "@@IMAGE: a.png\n@@IMAGE: b.png\n@@FILE: q.pdf")
+        self.assertEqual((imgs, sent), ([], []))
+        self.assertTrue(any("a.png" in n and "b.png" in n and "q.pdf" in n for n in notes))
+
+    def test_file_type_wins_when_both_flags_are_on(self):  # r2 F2: mom/dennis have images and files
+        notes, sent, imgs = self.run_deliver(dict(self.A, files=True), "here\n@@FILE: x.png\n@@FILE: q.pdf")
+        self.assertEqual(imgs, [("x.png", None), ("q.pdf", (".pdf",))])
 
     def test_media_prompt_names_only_allowed_markers(self):
         self.assertIn("@@IMAGE:", relay.media_prompt(self.A))
@@ -81,6 +93,22 @@ class Media(unittest.TestCase):
         notes, sent, _ = self.run_deliver(self.A, "I updated the CSV and replied to him.")
         self.assertEqual(sent, [])
         self.assertTrue(any("NOTHING was sent to lara" in n for n in notes))
+
+
+class History(unittest.TestCase):
+    def test_r1_F4_own_report_message_shows_as_hidden_not_empty(self):
+        import tempfile, sqlite3
+        home = tempfile.mkdtemp()
+        rows = [("2026-11-21 14:46:37", "me", 1, "I updated the CSV and replied to him.", ""),
+                ("2026-11-21 14:46:26", "316", 0, "hey", "")]
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE messages (timestamp, sender, is_from_me, content, media_type, chat_jid)")
+        db.executemany("INSERT INTO messages VALUES (?,?,?,?,?,'c@s')", rows)
+        with Patch(CFG={"limits": {"history_messages": 10}}, db=lambda name: db, member=lambda a, s: s):
+            path = relay.write_history({"jid": "c@s", "home": home, "members": {}})
+        text = relay.read(path)
+        self.assertIn("(our message, hidden as a report)", text)
+        self.assertNotIn("(empty)", text)
 
 
 if __name__ == "__main__":
