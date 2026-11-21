@@ -4465,11 +4465,12 @@ def lead_claim(chat, content, media_type):
     if not re.fullmatch(r"\d{5,25}", number) or number in known:
         return None  # never a second agent for the owner, the bot or a contact (e.g. one that wrote from a LID)
     try:  # #242 r2 F1: a chat the owner already wrote in is a person he knows, never a public lead (its history
-        c = db("messages.db")  # would go into the lead's prompt). ponytail: unreadable db = claim, as before.
-        mine = c.execute("SELECT 1 FROM messages WHERE chat_jid = ? AND is_from_me LIMIT 1", (chat,)).fetchone()
+        c = db("messages.db")  # would go into the lead's prompt). Also under the phone jid of a LID chat (r3 R2).
+        mine = c.execute("SELECT 1 FROM messages WHERE chat_jid IN (?, ?) AND is_from_me LIMIT 1",
+                         (chat, f"{number}@s.whatsapp.net")).fetchone()
         c.close()
     except sqlite3.Error:
-        mine = None
+        mine = True  # r3 R1: cannot check = no claim (fail closed); the person's next message tries again
     if mine:
         return None
     today = f"{agent_now(t):%Y-%m-%d}"

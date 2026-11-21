@@ -40,8 +40,10 @@ class Leads(unittest.TestCase):
         self.tmp.cleanup()
 
     def patch(self, **kw):
-        def no_db(name):
-            raise relay.sqlite3.Error("no bridge in tests")
+        def no_db(name):  # an empty bridge: no lid map, no messages from the owner
+            c = relay.sqlite3.connect(":memory:")
+            c.execute("CREATE TABLE messages (chat_jid TEXT, is_from_me BOOLEAN)")
+            return c
         kw.setdefault("db", no_db)
         return Patch(CFG=self.cfg, OWNER="15551234567@s.whatsapp.net", own_jid=lambda: "972557124198@s.whatsapp.net",
                      agent_note=lambda n, t, dry=False: self.notes.append((n, t)),
@@ -151,6 +153,7 @@ class Leads(unittest.TestCase):
             c = relay.sqlite3.connect(":memory:")
             c.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT, pn TEXT)")
             c.execute("CREATE TABLE chats (jid TEXT, name TEXT)")
+            c.execute("CREATE TABLE messages (chat_jid TEXT, is_from_me BOOLEAN)")
             c.executemany("INSERT INTO whatsmeow_lid_map VALUES (?, ?)", lid_map)
             c.executemany("INSERT INTO chats VALUES (?, ?)", chats)
             return c
@@ -259,7 +262,7 @@ class Leads(unittest.TestCase):
 
 class LeadAlso(unittest.TestCase):
     """#242 (Omer, 21 Nov 2026): a free first text that names the group anywhere, in any language, is a lead too."""
-    tearDown, patch = Leads.tearDown, Leads.patch
+    tearDown, patch, fake_db = Leads.tearDown, Leads.patch, Leads.fake_db
 
     def setUp(self):
         Leads.setUp(self)
@@ -305,6 +308,18 @@ class LeadAlso(unittest.TestCase):
             self.assertIsNone(relay.lead_claim("31611111111@s.whatsapp.net", "how is the house of builders thing?", ""))
             self.assertIsNone(relay.lead_claim("31611111111@s.whatsapp.net", PREFIX, ""))
             self.assertIsNotNone(relay.lead_claim("31622222222@s.whatsapp.net", "house of builders sounds great", ""))
+        def locked(name):
+            raise relay.sqlite3.OperationalError("database is locked")
+        with self.patch(db=locked):  # r3 R1: cannot check = no claim
+            self.assertIsNone(relay.lead_claim("31633333333@s.whatsapp.net", "house of builders sounds great", ""))
+        c = relay.sqlite3.connect(path)
+        c.execute("INSERT INTO messages VALUES ('31644444444@s.whatsapp.net', 1)")
+        c.commit(); c.close()
+        mapped = self.fake_db(lid_map=[("999888777666555", "31644444444@s.whatsapp.net")])
+        def both(name):  # the lid map from fake_db, the owner's message under the phone jid from path
+            return relay.sqlite3.connect(path) if name == "messages.db" else mapped(name)
+        with self.patch(db=both):  # r3 R2: a LID chat of a person the owner wrote to by phone
+            self.assertIsNone(relay.lead_claim("999888777666555@lid", "house of builders?", ""))
 
     def test_r2_F4_lead_also_on_a_normal_agent_is_refused_before_the_poll(self):
         err, _, _ = relay.config_now("bob", {"lead_also": "house of builders"}, self.cfg, relay.read(self.conf))
