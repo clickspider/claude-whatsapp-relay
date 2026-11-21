@@ -81,8 +81,10 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(texts[-1], ("ran@s", "Here it is"))
         self.assertEqual(len(texts), 3)  # 2 refused paths: notes to the owner
         sent.clear()
-        relay.deliver("x@s", dict(a, files=False), "Hi\n@@FILE: cv/cv.pdf", False)  # off = nothing goes out
+        texts.clear()
+        relay.deliver("x@s", dict(a, files=False, dir=home), "Hi\n@@FILE: cv/cv.pdf", False)  # off = nothing goes out
         self.assertEqual(sent, [])
+        self.assertFalse(any(c == "x@s" for c, _ in texts))  # #242: the text is held too, never sent without it
 
     def test_video_marker_sends_only_small_videos_in_home(self):
         # #203: a contact agent sends a video from its home
@@ -117,7 +119,7 @@ class ParseTests(unittest.TestCase):
         relay.deliver("carl@s", a, "Hi\n@@VIDEO: media/out/wall.mp4", False)
         self.assertEqual(receipts, ["?", "?"])
         sent.clear()
-        relay.deliver("x@s", dict(a, videos=False), "Hi\n@@VIDEO: media/out/wall.mp4", False)  # off = nothing goes out
+        relay.deliver("x@s", dict(a, videos=False, dir=home), "Hi\n@@VIDEO: media/out/wall.mp4", False)  # off = nothing goes out
         relay.deliver("x@s", dict(a, trust="draft", dir=tempfile.mkdtemp()), "Hi\n@@VIDEO: media/out/wall.mp4", False)  # held draft: no video
         self.assertEqual(sent, [])
         self.assertIn("videos", relay.CONTACT_BOOL)  # @@CONFIG / @@CONTACT may set it

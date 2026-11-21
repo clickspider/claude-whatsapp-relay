@@ -543,7 +543,7 @@ def agent_args(cfg, a, sid, new):
         args += ["--settings", json.dumps(settings)]
     voice = owner_voice(cfg) if agent_voice(a) else ""
     # One --append-system-prompt (a second one would replace the first): security always, voice opt-in.
-    args += ["--append-system-prompt", AGENT_SECURITY + LANGUAGE_RULE + agent_base_rules(cfg, a) + react_prompt(cfg) + ("\nYou write in the owner's name. Write like the owner. "
+    args += ["--append-system-prompt", AGENT_SECURITY + LANGUAGE_RULE + agent_base_rules(cfg, a) + media_prompt(a) + react_prompt(cfg) + ("\nYou write in the owner's name. Write like the owner. "
              "Style guide follows.\n" + voice if voice else "")]
     return args + ["--session-id" if new else "--resume", sid]
 
@@ -1100,6 +1100,19 @@ _react = threading.local()  # the reaction the answer picked, for the with_feedb
 def react_on(cfg):
     fb = cfg["feedback"]
     return bool(fb.get("reactions") and fb.get("context_reactions"))
+
+
+def media_prompt(a):
+    """#242 (Lara, 21 Nov 2026): agents were never told the media markers, guessed '@@FILE' for pictures,
+    and 10 pictures were dropped. Tell each agent the markers it may use."""
+    kinds = [(m, what) for k, m, what in (("images", "IMAGE", ".jpg/.png/.webp picture"),
+                                          ("videos", "VIDEO", ".mp4/.mov video"), ("files", "FILE", "PDF"))
+             if a.get(k)]
+    if not kinds:
+        return ""
+    return ("\nMEDIA: to send a file from your home folder, add one line per file: "
+            + "; ".join(f"'@@{m}: <path in your home> | <caption>' for a {what}" for m, what in kinds)
+            + ". Nothing else can be sent. Never say a file is sent unless you added its line.")
 
 
 def react_prompt(cfg):
@@ -3291,7 +3304,7 @@ def write_history(a):
         return None
     # our own old leaks stay out: the agent copied the 'I sent Yakov ...' shape from its history
     lines = [f"{str(t)[:16]} {'me' if me else member(a, s) or s}: "
-             f"{((split_report(text)[0] if me and text else text) or '(' + (mt or 'empty') + ')')[:500]}"
+             f"{((split_report(text)[0] if me and text else text) or ('(our message, hidden as a report)' if me and text else '(' + (mt or 'empty') + ')'))[:500]}"
              for t, s, me, text, mt in reversed(rows)]
     path = os.path.join(a["home"], "history.md")
     write(path, f"# Last {len(rows)} messages of this chat, oldest first\n" + untrusted("\n".join(lines)) + "\n")
@@ -3333,7 +3346,8 @@ WORK_REPORT_RE = re.compile(  # #242 (Tom, 21 Nov 2026): "I wrote the lead file 
     r"^\s*(?:here(?:'s| is) (?:my|the) (?:reply|answer|message)\b"
     r"|(?:i(?:'ve| have)? |just )?(?:wrote|written|saved|updated|logged|sent|replied|answered)\b.*"
     r"\b(?:reply|answer|lead file|lead\.json|csv|rules\.md|home/|the chat)\b)"
-    r"|\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*$", re.I)
+    r"|^\s*here(?:'s| is) what i sent\b"
+    r"|\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*[*_]*\s*$", re.I)
 
 
 def work_report(line):
@@ -3487,7 +3501,10 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     body, cut = split_report(body)
     m["NOTE"] += [f"held back from the chat (an English report in the message text): {p}" for p in cut]
     name, owner = a["name"], CFG["owner"]["name"]
-    held = (m["HOLD"] or a["trust"] == "draft" or hold) and allow_hold
+    media, dropped = media_route(a, m)  # #242: a picture under @@FILE goes as a picture; a refused one is loud
+    if dropped:  # the text says "here are the pictures": never send it without them, also on an inbox turn
+        agent_note(name, f"NOT sent to {name}: {'; '.join(dropped)}. Its message is held for you, not sent.", dry)
+    held = ((m["HOLD"] or a["trust"] == "draft" or hold) and allow_hold) or bool(dropped)
     if not held:  # a held draft is not reviewed yet: its reaction never goes out
         pick_react(OWNER if dry else jid, emoji)
     for note in m["NOTE"]:
@@ -3501,11 +3518,11 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     for q, opts in asks:  # to the owner (private), or to the contact when ask_contact is on
         to_contact = a["ask_contact"] and not dry
         ask(jid if to_contact else OWNER, q if to_contact else f"{name} asks: {q}", opts, kind="ask", agent=name)
-    images = m["IMAGE"] if a.get("images") and not held else []  # a held draft sends no images
-    videos = m["VIDEO"] if a.get("videos") and not held else []
-    files = m["FILE"] if a.get("files") and not held else []
+    images, videos, files = ([], [], []) if held else media  # a held draft sends no media
     media = images or videos or files
     if not body and not media:
+        if cut:  # #242 r1 F1: the whole answer was a work report
+            agent_note(name, f"NOTHING was sent to {name}: its whole answer looked like a work report.", dry)
         return sending_text(refs, "")
     if held:
         flag(a, "pending", body)
@@ -3537,6 +3554,27 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     send_text(OWNER if dry else jid, (f"[dry run → {name}]\n" if dry else "") + body, quote=quote, mentions=tags)
     if a["gifs"] and (m["GIF"] or m["STICKER"]):
         send_gif(OWNER if dry else jid, m["STICKER"] or m["GIF"], sticker=bool(m["STICKER"]))
+
+
+MEDIA_EXT = {"IMAGE": (".jpg", ".jpeg", ".png", ".webp"), "VIDEO": (".mp4", ".mov"), "FILE": (".pdf",)}
+MEDIA_FLAG = {"IMAGE": "images", "VIDEO": "videos", "FILE": "files"}
+
+
+def media_route(a, m):
+    """@@IMAGE/@@VIDEO/@@FILE lines -> ((images, videos, files), [refused, with why]). A marker the agent may not
+    use goes by its file type instead (a picture under @@FILE, files = false, images = true: a picture). A file
+    the agent may send in no way is refused, never silent."""
+    out, dropped = {"IMAGE": [], "VIDEO": [], "FILE": []}, []
+    for marker in ("IMAGE", "VIDEO", "FILE"):
+        for spec in m.get(marker, []):
+            path = spec.partition("|")[0].strip().strip("'\"").lower()
+            kind = marker if a.get(MEDIA_FLAG[marker]) else next(  # its own kind first (its checks refuse loudly)
+                (k for k, ext in MEDIA_EXT.items() if path.endswith(ext)), marker)
+            if a.get(MEDIA_FLAG[kind]):
+                out[kind].append(spec)
+            else:
+                dropped.append(f"{spec.partition('|')[0].strip()} (this agent has {MEDIA_FLAG[kind]} = false)")
+    return (out["IMAGE"], out["VIDEO"], out["FILE"]), dropped
 
 
 VIDEO_MAX_MB = 32  # ponytail: keeps the upload inside the bridge's 60 s write timeout on a normal line; raise with care

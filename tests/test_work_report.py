@@ -15,11 +15,17 @@ class WorkReport(unittest.TestCase):
                 ("Here is my reply:\nhey noa, what are you building?", "hey noa, what are you building?", ["Here is my reply:"]),
                 ("hey there\n\nI saved the lead.json and stopped.", "hey there", ["I saved the lead.json and stopped."]),
                 ("I updated the CSV and replied to him.", "", ["I updated the CSV and replied to him."]),
-                ("שלום\n\nI wrote the lead file and sent this reply:", "שלום", ["I wrote the lead file and sent this reply:"])):
+                ("שלום\n\nI wrote the lead file and sent this reply:", "שלום", ["I wrote the lead file and sent this reply:"]),
+                ("Here's my reply, short and warm\nhey", "hey", ["Here's my reply, short and warm"]),  # r1 F2
+                ("Done. Sent this reply:\nhey", "hey", ["Done. Sent this reply:"]),
+                ("**I wrote the lead file and sent this reply:**\nhey", "hey", ["**I wrote the lead file and sent this reply:**"]),  # r1 F3
+                ("Here's what I sent:\nhey", "hey", ["Here's what I sent:"]),
+                ("I sent the photos in the chat\nhey", "hey", ["I sent the photos in the chat"])):
             self.assertEqual(relay.split_report(text), (body, cut), text)
 
     def test_kept(self):
-        for text in ("I sent you the deck yesterday, did you see it?", "thanks Tom, sent this to daniel already",
+        for text in ("I sent you the reply yesterday", "I sent the reply " + "x" * 200,  # r1 F2: you-guard, 200 cap
+                     "I sent you the deck yesterday, did you see it?", "thanks Tom, sent this to daniel already",
                      "sent! 🙂", "how far along is it?", "I wrote a CRM for vets, its live",
                      "hey, this is Daniel's assistant. daniel reads everything here\nwhat are you building?"):
             self.assertEqual(relay.split_report(text), (text, []), text)
@@ -35,6 +41,46 @@ class WorkReport(unittest.TestCase):
             relay.deliver("31611111111@s.whatsapp.net", a, "I updated the CSV and replied to him.", False)
         self.assertEqual(sent, [])
         self.assertTrue(any("I updated the CSV" in n for n in notes))
+
+
+class Media(unittest.TestCase):
+    """#242 (Lara, 21 Nov 2026): 10 pictures under @@FILE were dropped without a word (files = false)."""
+    A = {"name": "lara", "trust": "reply", "images": True, "videos": False, "files": False, "checkins": False,
+         "ask_contact": False, "mentions": False, "gifs": False, "trial_hours": 0, "home": "/tmp"}
+
+    def run_deliver(self, a, out, allow_hold=True):
+        notes, sent, imgs = [], [], []
+        with Patch(CFG={"prompts": {"owner_note_marker": "NOTE"}, "owner": {"name": "Owner"}, "ui": {"polls": False}},
+                   OWNER="15551234567@s.whatsapp.net",
+                   agent_note=lambda n, t, dry=False: notes.append(t), send_text=lambda c, t, **k: sent.append((c, t)),
+                   sending_text=lambda *x: None, pick_react=lambda *x: None, log_thread=lambda *x, **k: None,
+                   apply_fixes=lambda c, o: o, pick_quote=lambda *x: None, flag=lambda *x: None,
+                   send_agent_image=lambda a, c, spec, **k: imgs.append((spec, k.get("exts")))):
+            relay.deliver("31627565678@s.whatsapp.net", a, out, False, allow_hold=allow_hold)
+        return notes, sent, imgs
+
+    def test_picture_under_file_goes_as_a_picture(self):
+        notes, sent, imgs = self.run_deliver(self.A, "here they are\n@@FILE: photobooth-frame/mockup-1.png\n@@IMAGE: b.jpg | two")
+        self.assertEqual(sorted(s for s, _ in imgs), ["b.jpg | two", "photobooth-frame/mockup-1.png"])
+        self.assertEqual(sent, [("31627565678@s.whatsapp.net", "here they are")])
+        self.assertFalse(notes)
+
+    def test_a_refused_file_holds_the_text_and_tells_the_owner_also_on_an_inbox_turn(self):
+        for allow_hold in (True, False):
+            notes, sent, imgs = self.run_deliver(self.A, "here is the pdf\n@@FILE: quote.pdf", allow_hold)
+            self.assertEqual(imgs, [])
+            self.assertFalse(any(c == "31627565678@s.whatsapp.net" for c, _ in sent))  # nothing to Lara
+            self.assertTrue(any("NOT sent to lara" in n and "files = false" in n for n in notes))
+
+    def test_media_prompt_names_only_allowed_markers(self):
+        self.assertIn("@@IMAGE:", relay.media_prompt(self.A))
+        self.assertNotIn("@@FILE:", relay.media_prompt(self.A))
+        self.assertEqual(relay.media_prompt(dict(self.A, images=False)), "")
+
+    def test_all_report_answer_says_nothing_was_sent(self):
+        notes, sent, _ = self.run_deliver(self.A, "I updated the CSV and replied to him.")
+        self.assertEqual(sent, [])
+        self.assertTrue(any("NOTHING was sent to lara" in n for n in notes))
 
 
 if __name__ == "__main__":
