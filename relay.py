@@ -3343,11 +3343,13 @@ URL_RE = re.compile(r"\S*://\S+|www\.\S+")
 
 
 WORK_REPORT_RE = re.compile(  # #242 (Tom, 21 Nov 2026): "I wrote the lead file and sent this reply:" reached a lead
-    r"^\s*(?:here(?:'s| is) (?:my|the) (?:reply|answer|message)\b"
+    r"^\s*(?:here(?:'s| is) (?:my|the) (?:reply|answer|message)\b(?!.*:\s*[^\s*_])"  # r4 F1: "here's the answer: yes" stays
     r"|(?:i(?:'ve| have)? |just )?(?:wrote|written|saved|updated|logged|sent|replied|answered)\b.*"
     r"\b(?:reply|answer|lead file|lead\.json|csv|rules\.md|home/|the chat)\b)"
     r"|^\s*here(?:'s| is) what i sent\s*:?\s*$"
-    r"|\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*[*_]*\s*$", re.I)
+    r"|\b(?:sent|wrote|here(?:'s| is))\b.*\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*[*_]*\s*$",
+    re.I)  # r4 F1: the last branch needs sent/wrote/here is, so "Please send Oma this message:" stays
+BARE_HEADER_RE = re.compile(r":\s*[*_]*\s*$")  # "Here is my reply:" only introduces the text after it
 
 
 def work_report(line):
@@ -3499,22 +3501,31 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     out = SKIP_RE.sub("", out).strip()
     body, m = parse(out)
     body, cut = split_report(body)
-    m["NOTE"] += [f"held back from the chat (an English report in the message text): {p}" for p in cut]
+    m["NOTE"] += [f"held back from the chat (a work report in the message text): {p}" for p in cut]
     name, owner = a["name"], CFG["owner"]["name"]
+    # r4 F1: a cut line that is not a bare header ("Sent the reply to the landlord, he agrees.") may be words
+    # for the reader: with text left, the answer waits for the owner (a draft), or on a path without drafts
+    # nothing goes out. An extra hold beats a changed message.
+    unsure = [c for c in cut if work_report(c) and not BARE_HEADER_RE.search(c)] if body else []  # not the
+    # old Latin-paragraph cuts in Hebrew/Russian chats (those go out as before)
     media, dropped = media_route(a, m)  # #242: a picture under @@FILE goes as a picture; a refused one is loud
-    if dropped:  # the text says "here are the pictures": NOTHING goes out, no draft (an ok would send the text
+    if dropped or (unsure and not allow_hold):  # the text says "here are the pictures": NOTHING goes out, no draft (an ok would send the text
         # without them, review r2 F1). The owner side gets all of it, to have the agent resend it right.
         for note in m["NOTE"]:
             agent_note(name, note, dry)
         lost = [f"@@REMIND {r}" for r in m.get("REMIND", [])] + (
             [f"@@NEXT_CHECKIN {m['NEXT_CHECKIN']}"] if m["NEXT_CHECKIN"] else [])  # r3 F2: not set either
-        agent_note(name, f"NOTHING was sent to {name} (no text, no files): it may not send "
-                         f"{'; '.join(dropped)}. Held text: {body or '(none)'} | all its files: "
-                         f"{'; '.join(x for k in ('IMAGE', 'VIDEO', 'FILE') for x in m[k])}"
+        why = (f"it may not send {'; '.join(dropped)}" if dropped else
+               f"its answer starts or ends with what looks like a work report ({' | '.join(unsure)}), "
+               f"and this turn cannot hold a draft")
+        agent_note(name, f"NOTHING was sent to {name} (no text, no files): {why}. Held text: {body or '(none)'}"
+                         f" | all its files: {'; '.join(x for k in ('IMAGE', 'VIDEO', 'FILE') for x in m[k])}"
                          + (f" | not set: {'; '.join(lost)}" if lost else "")
-                         + ". Have it resend with the right markers.", dry)
-        return sending_text(refs, "")  # after the note (r3 F1): a crash before it re-runs the turn, never loses it
-    held = (m["HOLD"] or a["trust"] == "draft" or hold) and allow_hold
+                         + (". Have it resend with the right markers." if dropped else ". Send it yourself if it is right."), dry)
+        # after the note (r3 F1): a crash before the receipt re-runs the turn, never loses it. At-least-once on
+        # purpose (r4 F3): the owner side can then get this note twice, or this note and then a real send.
+        return sending_text(refs, "")
+    held = (m["HOLD"] or a["trust"] == "draft" or hold or unsure) and allow_hold
     if not held:  # a held draft is not reviewed yet: its reaction never goes out
         pick_react(OWNER if dry else jid, emoji)
     for note in m["NOTE"]:
@@ -3537,8 +3548,9 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     if held:
         flag(a, "pending", body)
         log_thread(a, f"AGENT (held for {owner})", body, m["EN"], dry)
-        send_text(OWNER, f"📝 Draft for {name}, held for your OK.\nEN: {m['EN'] or '(no gist)'}\n\n"
-                         f"{body}\n\nReply /{name} ok to send it, or /{name} <your words>.")
+        send_text(OWNER, f"📝 Draft for {name}, held for your OK.\nEN: {m['EN'] or '(no gist)'}\n\n{body}\n\n"
+                         + (f"Cut as a work report, NOT in this draft: {' | '.join(unsure)}\n\n" if unsure else "")
+                         + f"Reply /{name} ok to send it, or /{name} <your words>.")
         if CFG["ui"]["polls"]:
             ask(OWNER, f"{name} draft: send it?", DRAFT_OPTIONS, kind="draft", agent=name, draft=digest(body))
         return sending_text(refs, "")

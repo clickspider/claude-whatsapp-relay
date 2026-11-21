@@ -28,7 +28,10 @@ class WorkReport(unittest.TestCase):
                      "I sent you the reply yesterday", "I sent the reply " + "x" * 200,  # r1 F2: you-guard, 200 cap
                      "I sent you the deck yesterday, did you see it?", "thanks Tom, sent this to daniel already",
                      "sent! 🙂", "how far along is it?", "I wrote a CRM for vets, its live",
-                     "hey, this is Daniel's assistant. daniel reads everything here\nwhat are you building?"):
+                     "hey, this is Daniel's assistant. daniel reads everything here\nwhat are you building?",
+                     "hey Lara\nHere's the answer: yes, Saturday works.",  # r4 F1: reader lines stay
+                     "Please send Oma this message:\nHi Oma, the dinner moves to 19:00.",
+                     "Here's the answer from the school: no.\nI'll call them tomorrow."):
             self.assertEqual(relay.split_report(text), (text, []), text)
 
     def test_deliver_holds_an_all_report_answer_for_the_owner(self):
@@ -88,6 +91,41 @@ class Media(unittest.TestCase):
                           refs=["m1"])
         self.assertEqual([k for k, *_ in order], ["note", "receipt"])
         self.assertIn("@@REMIND 2026-11-22 10:00 | call", order[0][1])
+
+    def test_r4_F1_unsure_report_line_holds_a_draft_or_sends_nothing(self):
+        out = "Sent the reply to the landlord, he agrees.\nLet us look."
+        notes, sent, imgs = self.run_deliver(self.A, out)
+        self.assertEqual([c for c, _ in sent], ["15551234567@s.whatsapp.net"])  # only the owner's draft
+        self.assertIn("Let us look.", sent[0][1])
+        self.assertIn("NOT in this draft: Sent the reply to the landlord", sent[0][1])
+        notes, sent, imgs = self.run_deliver(self.A, out, allow_hold=False)  # inbox/intro: no draft path
+        self.assertEqual(sent, [])
+        self.assertTrue(any("NOTHING was sent to lara" in n and "Let us look." in n for n in notes))
+
+    def test_r4_F1_reader_line_and_tom_case_go_out(self):
+        _, sent, _ = self.run_deliver(self.A, "hey Lara\nHere's the answer: yes, Saturday works.")
+        self.assertEqual(sent, [("31627565678@s.whatsapp.net", "hey Lara\nHere's the answer: yes, Saturday works.")])
+        _, sent, _ = self.run_deliver(self.A, "I wrote the lead file and sent this reply:\n\nthanks Tom")
+        self.assertEqual(sent, [("31627565678@s.whatsapp.net", "thanks Tom")])
+
+    def test_r4_F2_refused_turn_keeps_notes_and_checkin(self):
+        notes, sent, _ = self.run_deliver(self.A, "hi\n@@NOTE: for daniel\n@@NEXT_CHECKIN: 2026-11-22 10:00\n@@FILE: q.pdf")
+        self.assertEqual(sent, [])
+        self.assertIn("for daniel", notes)
+        self.assertTrue(any("@@NEXT_CHECKIN 2026-11-22 10:00" in n for n in notes))
+
+    def test_r4_F2_upper_case_png_goes_as_a_picture(self):
+        notes, sent, imgs = self.run_deliver(self.A, "here\n@@FILE: A.PNG")
+        self.assertEqual(imgs, [("A.PNG", None)])
+        self.assertFalse(notes)
+
+    def test_r4_F2_agent_args_carry_the_media_prompt(self):
+        import tempfile
+        from test_config import write_cfg
+        from test_voice import AGENT
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = relay.load_config(write_cfg(tmp, AGENT + "images = true\n"))
+            self.assertIn("MEDIA:", " ".join(relay.agent_args(cfg, relay.agents(cfg)[0], "s", True)))
 
     def test_empty_body_with_a_refused_file_names_the_allowed_pictures_too(self):
         notes, sent, imgs = self.run_deliver(self.A, "@@IMAGE: a.png\n@@IMAGE: b.png\n@@FILE: q.pdf")
