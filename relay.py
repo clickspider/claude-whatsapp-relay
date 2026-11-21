@@ -3506,11 +3506,14 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
         # without them, review r2 F1). The owner side gets all of it, to have the agent resend it right.
         for note in m["NOTE"]:
             agent_note(name, note, dry)
-        sending_text(refs, "")
-        return agent_note(name, f"NOTHING was sent to {name} (no text, no files): it may not send "
-                                f"{'; '.join(dropped)}. Held text: {body or '(none)'} | all its files: "
-                                f"{'; '.join(x for k in ('IMAGE', 'VIDEO', 'FILE') for x in m[k])}. "
-                                f"Have it resend with the right markers.", dry)
+        lost = [f"@@REMIND {r}" for r in m.get("REMIND", [])] + (
+            [f"@@NEXT_CHECKIN {m['NEXT_CHECKIN']}"] if m["NEXT_CHECKIN"] else [])  # r3 F2: not set either
+        agent_note(name, f"NOTHING was sent to {name} (no text, no files): it may not send "
+                         f"{'; '.join(dropped)}. Held text: {body or '(none)'} | all its files: "
+                         f"{'; '.join(x for k in ('IMAGE', 'VIDEO', 'FILE') for x in m[k])}"
+                         + (f" | not set: {'; '.join(lost)}" if lost else "")
+                         + ". Have it resend with the right markers.", dry)
+        return sending_text(refs, "")  # after the note (r3 F1): a crash before it re-runs the turn, never loses it
     held = (m["HOLD"] or a["trust"] == "draft" or hold) and allow_hold
     if not held:  # a held draft is not reviewed yet: its reaction never goes out
         pick_react(OWNER if dry else jid, emoji)

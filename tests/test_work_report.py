@@ -75,6 +75,20 @@ class Media(unittest.TestCase):
             for part in ("quote.pdf", "files = false", "a.png", "c.png", "here are the 3 pictures"):
                 self.assertIn(part, n)
 
+    def test_r3_note_before_receipt_and_lost_reminders_named(self):
+        order = []
+        with Patch(CFG={"prompts": {"owner_note_marker": "NOTE"}, "owner": {"name": "Owner"}, "ui": {"polls": False}},
+                   OWNER="15551234567@s.whatsapp.net",
+                   agent_note=lambda n, t, dry=False: order.append(("note", t)),
+                   sending_text=lambda refs, t: order.append(("receipt", t)),
+                   send_text=lambda *x, **k: order.append(("send", x)), pick_react=lambda *x: order.append(("react",)),
+                   log_thread=lambda *x, **k: None, apply_fixes=lambda c, o: o, flag=lambda *x: order.append(("flag", x)),
+                   send_agent_image=lambda *x, **k: order.append(("img", x))):
+            relay.deliver("c@s", self.A, "hi\n@@REACT: 👍\n@@REMIND: 2026-11-22 10:00 | call\n@@FILE: q.pdf", False,
+                          refs=["m1"])
+        self.assertEqual([k for k, *_ in order], ["note", "receipt"])
+        self.assertIn("@@REMIND 2026-11-22 10:00 | call", order[0][1])
+
     def test_empty_body_with_a_refused_file_names_the_allowed_pictures_too(self):
         notes, sent, imgs = self.run_deliver(self.A, "@@IMAGE: a.png\n@@IMAGE: b.png\n@@FILE: q.pdf")
         self.assertEqual((imgs, sent), ([], []))
