@@ -37,6 +37,20 @@ LEAD_PREFIX_ERR = "lead_prefix must be 10-80 letters, digits, spaces or ,.!?'&:-
 def lead_prefix_ok(p):
     """A safe prefix that cannot match everyone: plain text and at least 3 words (#242 review F3)."""
     return bool(LEAD_PREFIX_RE.match(str(p))) and len(re.findall(r"\w+", str(p))) >= 3
+
+
+LEAD_ALSO_ERR = "lead_also must be 10-80 letters, digits, spaces or ,.!?'&:-, with 10+ letters or digits"
+
+
+def lead_also_ok(p):
+    """A phrase that may stand anywhere in a free first text (#242, Omer 21 Nov): plain text, 10+ letters/digits."""
+    return bool(LEAD_PREFIX_RE.match(str(p))) and len(lead_compact(p)) >= 10
+
+
+def lead_compact(text):
+    """'Hi, House of Builders!' -> 'hihouseofbuilders': letters and digits only, so a phrase still matches when
+    a language glues a letter to it (Hebrew 'בhouse of builders'), in a domain ('houseofbuilders.nl') or a tag."""
+    return "".join(re.findall(r"\w+", (text or "").casefold()))
 NAME_RE = re.compile(r"^[a-z]+$")  # owner commands are /<name>
 RESERVED_NAMES = ("new", "stop", "publish", "threads")  # owner command words: an agent of that name hides them
 UNTRUSTED_OPEN, UNTRUSTED_CLOSE = "<<<UNTRUSTED", "UNTRUSTED>>>"
@@ -101,7 +115,7 @@ AGENT_DEFAULTS = {"name": "", "jid": "", "live": False, "trust": "draft", "trigg
                   "group_label": "", "ask_contact": False, "use_owner_voice": None, "quiet_hours": True, "gifs": False, "images": False, "videos": False, "files": False, "mentions": False,
                   "self_per_day": 0, "auto_reply": "", "turns_per_day": None, "trial_hours": 0,
                   "turns_message": "", "trial_message": "", "status_marks": True,
-                  "lead_prefix": "", "leads_per_day": 20, "leads_csv": "", "rules": ""}
+                  "lead_prefix": "", "lead_also": "", "leads_per_day": 20, "leads_csv": "", "rules": ""}
 
 
 # ---------- config ----------
@@ -260,11 +274,15 @@ def validate(cfg):
         if n in names:
             err.append(f"agent name '{n}' is used twice.")
         names.add(n)
+        if a["lead_also"] and not a["lead_prefix"]:
+            err.append(f"agent {n}: lead_also works only on a lead agent (with lead_prefix).")
         if a["lead_prefix"]:  # #242: a lead agent answers NEW numbers, so it has no chat of its own
             if a["jid"]:
                 err.append(f'agent {n}: a lead agent (lead_prefix) has jid = "": it answers new numbers, not one chat.')
             if not lead_prefix_ok(a["lead_prefix"]):
                 err.append(f"agent {n}: {LEAD_PREFIX_ERR}")
+            if a["lead_also"] and not lead_also_ok(a["lead_also"]):
+                err.append(f"agent {n}: {LEAD_ALSO_ERR}")
             if a["trigger"] != "all" or a["inbox"] or a["checkins"] or a["self_per_day"]:
                 err.append(f"agent {n}: a lead agent needs trigger = \"all\" and no inbox, checkins or self_per_day.")
             v = a["leads_per_day"]
@@ -2694,7 +2712,7 @@ CONTACT_INT = {"max_context_tokens": (10_000, 200_000), "self_per_day": (0, 50),
 CONTACT_BASE = {"live": True, "trust": "reply", "trigger": "all", "use_owner_voice": True, "status_marks": False,
                 "inbox": True, "max_context_tokens": 100_000}
 CONTACT_KEYS = ("name", "jid", "live", "trust", "trigger", "use_owner_voice", "status_marks", "timezone",
-                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "lead_prefix") + tuple(CONTACT_INT)
+                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "lead_prefix", "lead_also") + tuple(CONTACT_INT)
 CONTACT_LEAD = "lead"  # '@@CONTACT: <name> | lead | lead_prefix=<text> | ...' = a lead agent (#242), no phone
 
 
@@ -2727,7 +2745,7 @@ def parse_keys(parts):
             f[k] = v.lower() == "true"
         elif k in CONTACT_INT and re.fullmatch(r"\d{1,6}", v):
             f[k] = int(v)
-        elif k in ("trust", "trigger", "timezone", "lead_prefix") and eq:
+        elif k in ("trust", "trigger", "timezone", "lead_prefix", "lead_also") and eq:
             f[k] = v
         elif p:
             err.append(f"'{p}' is not allowed (keys: {', '.join(CONTACT_KEYS[2:])}, note)")
@@ -2775,6 +2793,8 @@ def check_values(f):
             err.append(f"{k} must be a whole number {lo}-{hi}")
     if "lead_prefix" in f and not lead_prefix_ok(f["lead_prefix"]):
         err.append(LEAD_PREFIX_ERR)
+    if f.get("lead_also") and not lead_also_ok(f["lead_also"]):
+        err.append(LEAD_ALSO_ERR)
     if "timezone" in f:
         try:
             if not CONTACT_TZ_RE.match(str(f["timezone"])):
@@ -4359,7 +4379,7 @@ def lead_agent(t, chat, number):
     """The lead's own agent: the template's settings, its own folder, the template's RULES.md."""
     d = os.path.join(t["dir"], "leads", number)
     os.makedirs(os.path.join(d, "home"), mode=0o700, exist_ok=True)  # flag() and the run need the folder at once
-    return dict(t, jid=chat, name=f"{t['name']}-{number}", lead_of=t["name"], lead_number=number, lead_prefix="",
+    return dict(t, jid=chat, name=f"{t['name']}-{number}", lead_of=t["name"], lead_number=number, lead_prefix="", lead_also="",
                 dir=d, home=os.path.join(d, "home"), rules=t["rules"] or os.path.join(t["dir"], "RULES.md"),
                 inbox=False, checkins=False, self_per_day=0)
 
@@ -4424,13 +4444,16 @@ def lead_sync(a):
 
 
 def lead_claim(chat, content, media_type):
-    """An unknown direct chat whose first text starts with a lead agent's prefix -> that lead's new agent.
+    """An unknown direct chat whose first text starts with a lead agent's prefix, or holds its lead_also phrase
+    anywhere (free text, any language), -> that lead's new agent.
     Anything else -> None (ignored, as before)."""
     if media_type or not chat.endswith(("@s.whatsapp.net", "@lid")):
         return None
     words = lead_words(content)
+    whole = lead_compact(content)
     t = next((x for x in agents(CFG) if x["lead_prefix"] and x["live"] and flag(x, "paused") is None
-              and words.startswith(lead_words(x["lead_prefix"]))), None)
+              and (words.startswith(lead_words(x["lead_prefix"]))
+                   or (x["lead_also"] and lead_compact(x["lead_also"]) in whole))), None)
     if not t:
         return None
     number = lead_number(chat)

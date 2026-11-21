@@ -259,3 +259,39 @@ class Leads(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeadAlso(unittest.TestCase):
+    """#242 (Omer, 21 Nov 2026): a free first text that names the group anywhere, in any language, is a lead too."""
+    tearDown, patch = Leads.tearDown, Leads.patch
+
+    def setUp(self):
+        Leads.setUp(self)
+        self.cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace("leads_per_day = 2", 'leads_per_day = 9\nlead_also = "house of builders"')))
+        self.cfg["paths"]["state_dir"] = self.tmp.name
+
+    def test_free_text_with_the_phrase_claims_in_any_language_and_form(self):
+        self.assertEqual(relay.validate(self.cfg)[0], [])
+        with self.patch():
+            for n, text in ((31611111111, "היי דניאל! אני עומר, קבוצת house of builders מעניינת אותי :)"),
+                            (31622222222, "saw houseofbuilders.nl, can I join?"),
+                            (31633333333, "Hoi! Is HOUSE-OF-BUILDERS nog open?"),
+                            (31644444444, "שמעתי עלבhouse of builders")):
+                self.assertIsNotNone(relay.lead_claim(f"{n}@s.whatsapp.net", text, ""), text)
+            for n, text in ((31655555555, "hey daniel, are you free saturday?"),
+                            (31666666666, "builders of houses wanted"),
+                            (31677777777, "house of builder")):
+                self.assertIsNone(relay.lead_claim(f"{n}@s.whatsapp.net", text, ""), text)
+            self.assertIsNone(relay.lead_claim("31688888888@s.whatsapp.net", "house of builders", "image"))  # media: never
+            a = relay.lead_claim("31699999999@s.whatsapp.net", "house of builders?", "")
+            self.assertEqual((a["lead_prefix"], a["lead_also"]), ("", ""))  # a lead is never a template
+
+    def test_lead_also_is_checked(self):
+        for bad in ('lead_also = "hob"', 'lead_also = "house\\"of builders"'):
+            cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace("leads_per_day = 2", bad)))
+            self.assertTrue(any("lead_also" in e for e in relay.validate(cfg)[0]), bad)
+        cfg = relay.load_config(write_cfg(self.tmp.name, HOB.replace(f'lead_prefix = "{PREFIX}"\n', "").replace("leads_per_day = 2", 'lead_also = "house of builders"')))
+        self.assertTrue(any("only on a lead agent" in e for e in relay.validate(cfg)[0]))
+        self.assertTrue(relay.check_values({"lead_also": "hi"}))
+        self.assertEqual(relay.check_values({"lead_also": "house of builders"}), [])
+        self.assertEqual(relay.parse_keys(["lead_also=house of builders"])[0], {"lead_also": "house of builders"})
