@@ -3329,14 +3329,36 @@ NON_LATIN_RE = re.compile(r"[Ѐ-ӿ֐-׿؀-ۿ]")  # Cyrillic, Hebrew, Arabic
 URL_RE = re.compile(r"\S*://\S+|www\.\S+")
 
 
+WORK_REPORT_RE = re.compile(  # #242 (Tom, 21 Nov 2026): "I wrote the lead file and sent this reply:" reached a lead
+    r"^\s*(?:here(?:'s| is) (?:my|the) (?:reply|answer|message)\b"
+    r"|(?:i(?:'ve| have)? |just )?(?:wrote|written|saved|updated|logged|sent|replied|answered)\b.*"
+    r"\b(?:reply|answer|lead file|lead\.json|csv|rules\.md|home/|the chat)\b)"
+    r"|\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*$", re.I)
+
+
+def work_report(line):
+    """A line where the agent tells about its own work, not words for the person. Never a line that speaks
+    to the reader ('I sent you the file' is Daniel's voice to a contact), and only short lines."""
+    return (len(line) <= 200 and bool(WORK_REPORT_RE.search(line))
+            and not re.search(r"\b(?:you|your|u)\b", line, re.I))
+
+
 def split_report(body):
     """Unmarked text goes to the chat, so a report the agent writes to the owner's side ('I sent Yakov
     the split as one message.') once reached the contact (Yakov, 8 times on 4-5 Nov 2026). In a Hebrew,
     Russian or Arabic message, a first or last paragraph with only Latin words (4+, links not counted)
     is that report: -> (body without it, [cut paragraphs]). Same-script leaks (English chats) are not
     caught here; the inbox prompt line covers those."""
+    lines, cut = body.split("\n"), []  # #242: same-script work reports, any language, first/last lines only
+    while lines and (not lines[0].strip() or work_report(lines[0])):
+        line = lines.pop(0).strip()
+        cut += [line] if line else []
+    while lines and (not lines[-1].strip() or work_report(lines[-1])):
+        line = lines.pop().strip()
+        cut += [line] if line else []
+    body = "\n".join(lines).strip()
     if not NON_LATIN_RE.search(body):
-        return body, []
+        return body, cut
     paras = [p for p in re.split(r"\n[ \t]*\n", body) if p.strip()]
     report = lambda p: not NON_LATIN_RE.search(p) and len(re.findall(r"[A-Za-z]{2,}", URL_RE.sub("", p))) >= 4
     head, tail = [], []
@@ -3344,7 +3366,7 @@ def split_report(body):
         head.append(paras.pop(0).strip())
     while paras and report(paras[-1]):
         tail.insert(0, paras.pop().strip())
-    return "\n\n".join(paras).strip(), head + tail
+    return "\n\n".join(paras).strip(), cut + head + tail
 
 
 def agent_now(a):
