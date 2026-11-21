@@ -1,5 +1,5 @@
 """#242 (Tom, 21 Nov 2026): a lead agent sent "I wrote the lead file and sent this reply:" as part of its message.
-split_report now cuts such work-report lines at the start or end, in any script; lines that speak to the reader stay."""
+split_report now cuts such work-report lines at the start or end (English words, in a message of any script); lines that speak to the reader stay."""
 import os, sys, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -101,6 +101,28 @@ class Media(unittest.TestCase):
         notes, sent, imgs = self.run_deliver(self.A, out, allow_hold=False)  # inbox/intro: no draft path
         self.assertEqual(sent, [])
         self.assertTrue(any("NOTHING was sent to lara" in n and "Let us look." in n for n in notes))
+        self.assertTrue(any("Send it yourself" in n for n in notes))  # r5 M14
+
+    def test_r5_N1_N2_unsure_cut_with_files_sends_nothing(self):
+        for out in ("I updated the csv with the new RSVPs, we are at 41.\n@@IMAGE: chart.png",
+                    "Sent the reply to the landlord, he agrees.\nHere are the photos of the flat\n@@IMAGE: a.png\n@@IMAGE: b.png"):
+            notes, sent, imgs = self.run_deliver(self.A, out)
+            self.assertEqual((sent, imgs), ([], []), out)
+            n = next(n for n in notes if "NOTHING was sent to lara" in n)
+            self.assertIn("it has files", n)
+            self.assertIn(".png", n)
+
+    def test_r5_N3_report_line_leading_into_content_is_a_draft(self):
+        for out in ("Sent the reply to the school, they answered:\nNo trips on Friday.",
+                    "I wrote the reply to the venue like this:\nWe confirm 41 guests."):
+            notes, sent, imgs = self.run_deliver(self.A, out)
+            self.assertEqual([c for c, _ in sent], ["15551234567@s.whatsapp.net"], out)  # owner draft only
+            self.assertIn("NOT in this draft", sent[0][1])
+
+    def test_r5_headers_still_cut_clean(self):
+        for out, body in (("Here is my reply:\nשלום יעקב", "שלום יעקב"), ("Done. Sent this reply:\nhey", "hey")):
+            _, sent, _ = self.run_deliver(self.A, out)
+            self.assertEqual(sent, [("31627565678@s.whatsapp.net", body)], out)
 
     def test_r4_F1_reader_line_and_tom_case_go_out(self):
         _, sent, _ = self.run_deliver(self.A, "hey Lara\nHere's the answer: yes, Saturday works.")

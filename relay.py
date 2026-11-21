@@ -3349,7 +3349,8 @@ WORK_REPORT_RE = re.compile(  # #242 (Tom, 21 Nov 2026): "I wrote the lead file 
     r"|^\s*here(?:'s| is) what i sent\s*:?\s*$"
     r"|\b(?:sent|wrote|here(?:'s| is))\b.*\b(?:this|my|the following) (?:reply|answer|message)\s*:\s*[*_]*\s*$",
     re.I)  # r4 F1: the last branch needs sent/wrote/here is, so "Please send Oma this message:" stays
-BARE_HEADER_RE = re.compile(r":\s*[*_]*\s*$")  # "Here is my reply:" only introduces the text after it
+BARE_HEADER_RE = re.compile(  # r5 N3: only header shapes ("Here is my reply:", "... sent this reply:"), never any line
+    r"(?:^\W*here(?:'s| is)\b|\b(?:this|my|the following) (?:reply|answer|message)\s*)[^:]*:\s*[*_]*\s*$", re.I)
 
 
 def work_report(line):
@@ -3365,7 +3366,7 @@ def split_report(body):
     Russian or Arabic message, a first or last paragraph with only Latin words (4+, links not counted)
     is that report: -> (body without it, [cut paragraphs]). Same-script leaks (English chats) are not
     caught here; the inbox prompt line covers those."""
-    lines, cut = body.split("\n"), []  # #242: same-script work reports, any language, first/last lines only
+    lines, cut = body.split("\n"), []  # #242: English work-report lines, in a message of any script, first/last only
     while lines and (not lines[0].strip() or work_report(lines[0])):
         line = lines.pop(0).strip()
         cut += [line] if line else []
@@ -3506,10 +3507,12 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
     # r4 F1: a cut line that is not a bare header ("Sent the reply to the landlord, he agrees.") may be words
     # for the reader: with text left, the answer waits for the owner (a draft), or on a path without drafts
     # nothing goes out. An extra hold beats a changed message.
-    unsure = [c for c in cut if work_report(c) and not BARE_HEADER_RE.search(c)] if body else []  # not the
-    # old Latin-paragraph cuts in Hebrew/Russian chats (those go out as before)
+    has_media = any(m.get(k) for k in ("IMAGE", "VIDEO", "FILE"))
+    unsure = [c for c in cut if work_report(c) and not BARE_HEADER_RE.search(c)] if body or has_media else []
+    # only cuts that look like a work-report line; a plain Latin paragraph cut in a Hebrew/Russian chat goes on as
+    # before (one that holds a work-report line is held too). r5 N1/N2: with files, a draft would hide them
     media, dropped = media_route(a, m)  # #242: a picture under @@FILE goes as a picture; a refused one is loud
-    if dropped or (unsure and not allow_hold):  # the text says "here are the pictures": NOTHING goes out, no draft (an ok would send the text
+    if dropped or (unsure and (not allow_hold or has_media)):  # the text says "here are the pictures": NOTHING goes out, no draft (an ok would send the text
         # without them, review r2 F1). The owner side gets all of it, to have the agent resend it right.
         for note in m["NOTE"]:
             agent_note(name, note, dry)
@@ -3517,7 +3520,7 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
             [f"@@NEXT_CHECKIN {m['NEXT_CHECKIN']}"] if m["NEXT_CHECKIN"] else [])  # r3 F2: not set either
         why = (f"it may not send {'; '.join(dropped)}" if dropped else
                f"its answer starts or ends with what looks like a work report ({' | '.join(unsure)}), "
-               f"and this turn cannot hold a draft")
+               f"and it has files, or this turn cannot hold a draft")
         agent_note(name, f"NOTHING was sent to {name} (no text, no files): {why}. Held text: {body or '(none)'}"
                          f" | all its files: {'; '.join(x for k in ('IMAGE', 'VIDEO', 'FILE') for x in m[k])}"
                          + (f" | not set: {'; '.join(lost)}" if lost else "")
