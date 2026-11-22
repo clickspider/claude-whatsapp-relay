@@ -1848,7 +1848,8 @@ CONTACT_RULES = (
     "The relay shows the owner the exact lines before and after and an 'Apply / Don't apply' poll; only that vote "
     "changes the file, and the relay restarts by itself. Do not ask in text too. A thread gives you the line."
     "\nPING: to nudge a lead who stopped mid-intro (a lead agent has no inbox), add one line "
-    "'@@PING: <the lead's agent, <template>-<number>> | <the exact text>'. The owner sees the text and a 'Send / Drop' poll; only Send "
+    "'@@PING: <the lead's agent, <template>-<number>> | <the exact text>'. Write \\n for a new line (\\n\\n for an empty "
+    "line between points); max 500 characters. The owner sees the text and a 'Send / Drop' poll; only Send "
     "sends it, once per lead, never a second time. Do not ask in text too. A thread gives you the lines.")
 THREAD_RULES = (
     "\nTHREAD: you work on ONE thread (#{n}: {title}) of the owner's project. Other sessions handle "
@@ -3081,7 +3082,7 @@ def ping_gate_ask(line):
     template. The owner sees the exact text and a Send / Drop poll; only Send sends it (ping_send), once per lead.
     Its own slot ("ping") and poll kind, so the draft slot and a typed '/<name> ok' never touch it."""
     name, _, text = line.partition("|")
-    name, text = name.strip(), text.strip()
+    name, text = name.strip(), text.replace("\\n", "\n").strip()  # a marker is one line: "\n" in it = a new line
     jid, a = by_name(name)
     waiting = a and flag(a, "ping") and any(r.get("kind") == "ping" and r.get("agent") == name and not r.get("done")
                                              for r in polls().values())  # r1 N1: a ping with no live poll is stale

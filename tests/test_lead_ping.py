@@ -110,6 +110,15 @@ class LeadPing(unittest.TestCase):
         self.assertIsNone(self.flag("ping"))  # no poll made: nothing waits
         self.assertEqual((self.polls, self.to_lead()), ({}, []))
 
+    def test_backslash_n_in_the_marker_is_a_new_line(self):  # Daniel 22 Nov 19:03: points on their own lines
+        self.propose("hey Raz\\n\\n1) half circle\\n2) 6 evenings")
+        text = "hey Raz\n\n1) half circle\n2) 6 evenings"
+        self.assertEqual(self.flag("ping"), text)
+        self.assertTrue(self.sent[-1][1].endswith(text))  # the owner sees it as it will go out
+        self.vote()
+        self.assertEqual(self.to_lead(), [text])
+        self.assertIn("Write \\n for a new line", relay.CONTACT_RULES)
+
     def test_slot_is_written_before_the_poll(self):  # r2 N2
         seen = []
         self.propose(api=lambda path, body: seen.append(self.flag("ping")) or {"message_id": "P1"})
