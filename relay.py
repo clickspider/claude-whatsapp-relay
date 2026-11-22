@@ -561,7 +561,7 @@ def agent_args(cfg, a, sid, new):
 
 LIMIT_FLAGS = ("turns", "turns-told", "trial-start", "trial-told", "trial-warned", "trial-ended")
 # Every flag() file. tests/test_audit168.py checks that each flag(a, "<key>") in this file is listed here.
-STATE_FLAGS = LIMIT_FLAGS + ("leads-told", "last-in", "next-checkin", "paused", "pending", "ping-at", "pinged",
+STATE_FLAGS = LIMIT_FLAGS + ("leads-told", "last-in", "next-checkin", "paused", "pending", "ping", "ping-at", "pinged",
                              "reminders", "self-sent", "session-id")
 # Files a Claude session loads as instructions or settings (the owner's sessions read the dossier too).
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md")
@@ -1848,7 +1848,7 @@ CONTACT_RULES = (
     "The relay shows the owner the exact lines before and after and an 'Apply / Don't apply' poll; only that vote "
     "changes the file, and the relay restarts by itself. Do not ask in text too. A thread gives you the line."
     "\nPING: to nudge a lead who stopped mid-intro (a lead agent has no inbox), add one line "
-    "'@@PING: <lead agent name> | <the exact text>'. The owner sees the text and a 'Send / Drop' poll; only Send "
+    "'@@PING: <the lead's agent, <template>-<number>> | <the exact text>'. The owner sees the text and a 'Send / Drop' poll; only Send "
     "sends it, once per lead, never a second time. Do not ask in text too. A thread gives you the lines.")
 THREAD_RULES = (
     "\nTHREAD: you work on ONE thread (#{n}: {title}) of the owner's project. Other sessions handle "
@@ -3076,19 +3076,24 @@ PING_MAX = 500
 
 
 def ping_gate_ask(line):
-    """'@@PING: <lead agent> | <text>' (#242, Daniel 22 Nov 2026 09:32): one nudge to a lead who stopped
-    mid-intro. The owner sees the exact text and a Send / Drop poll; only Send sends it (ping_send).
-    Once per lead: a lead pinged before, or with a draft waiting, gets no new proposal."""
+    """'@@PING: <lead's agent> | <text>' (#242, Daniel 22 Nov 2026 09:32): one nudge to a lead who stopped
+    mid-intro (a lead's agent has no inbox). The target is a lead's own agent (<template>-<number>), never the
+    template. The owner sees the exact text and a Send / Drop poll; only Send sends it (ping_send), once per lead.
+    Its own slot ("ping") and poll kind, so the draft slot and a typed '/<name> ok' never touch it."""
     name, _, text = line.partition("|")
     name, text = name.strip(), text.strip()
     jid, a = by_name(name)
-    err = ("no such agent" if not a else "not a lead agent" if not a.get("lead_prefix")
+    waiting = a and flag(a, "ping") and any(r.get("kind") == "ping" and r.get("agent") == name and not r.get("done")
+                                             for r in polls().values())  # r1 N1: a ping with no live poll is stale
+    err = ("no such agent" if not a else "not a lead's own agent (<template>-<number>)" if not (a.get("lead_of") and jid)
            else "it was pinged before, and a lead gets one ping only" if flag(a, "pinged")
-           else "a ping or draft already waits for its vote" if flag(a, "pending")
+           else "a ping already waits for its vote" if waiting
            else "no text" if not text else f"the text is over {PING_MAX} characters" if len(text) > PING_MAX
            else "polls are off (ui.polls), so there is no vote to send it" if not CFG["ui"]["polls"] else "")
     if err:
         return agent_note("relay", f"@@PING not proposed ({line[:80]}): {err}")
+    flag(a, "ping-at", f"{agent_now(a):{REMIND_FMT}}")  # ping_send: the lead wrote after this -> not sent
+    flag(a, "ping", text)  # r1 N1: before the poll; a crash after it leaves a stale slot, which a new proposal replaces
     send_text(OWNER, f"📝 Ping for {name} (one only, never a second):\n\n{text}")
     question = f"{name} ping: send it?"
     try:
@@ -3097,26 +3102,27 @@ def ping_gate_ask(line):
     except Exception:
         mid = None
     if not mid:
+        flag(a, "ping", "")
         return send_text(OWNER, f"(could not make the poll, so nothing goes to {name}. Ask me again.)")
-    flag(a, "ping-at", f"{agent_now(a):{REMIND_FMT}}")  # ping_send: the lead wrote after this -> not sent
-    flag(a, "pending", text)
-    polls({mid: {"kind": "draft", "chat": OWNER, "question": question, "agent": name, "draft": digest(text)}})
+    polls({mid: {"kind": "ping", "chat": OWNER, "question": question, "agent": name, "draft": digest(text)}})
 
 
-def ping_send(name):
-    """Send on the owner's vote. 'pinged' is written before the send: a crash after it never sends a second
-    one (the vote's receipt says "uncertain" instead). Not sent when the lead wrote after the proposal."""
+def ping_send(name, h):
+    """Send on the owner's vote. The vote job is queued, so the text is checked against the poll's hash again
+    here. 'pinged' is written before the send: a crash after it never sends a second one (the vote's receipt
+    says "uncertain" instead). Not sent when the lead wrote after the proposal. Like '/<name> ok', his vote is
+    the gate: no quiet hours, turns_per_day or paused check (r1 N3, on purpose)."""
     jid, a = by_name(name)
-    text = flag(a, "pending") if a else None
-    if not text or flag(a, "pinged"):
+    text = flag(a, "ping") if a else None
+    if not text or digest(text) != h or flag(a, "pinged") or not (a.get("lead_of") and jid):
         return send_text(OWNER, f"No ping is waiting for {name}. Nothing was sent.")
     if (flag(a, "last-in") or "") >= (flag(a, "ping-at") or "~"):  # same minute counts: rather not send
-        flag(a, "pending", "")
+        flag(a, "ping", "")
         return send_text(OWNER, f"{name} wrote after the ping was proposed, so it was NOT sent. Its agent answers them.")
     flag(a, "pinged", f"{agent_now(a):{REMIND_FMT}}")
-    flag(a, "pending", "")
-    log_thread(a, f"AGENT (ping, sent after {CFG['owner']['name']}'s vote)", text)
+    flag(a, "ping", "")
     send_text(jid, text)
+    log_thread(a, f"AGENT (ping, sent after {CFG['owner']['name']}'s vote)", text)  # r1 N4: after the send
 CONFIG_APPLY, CONFIG_NO = "Apply", "Don't apply"
 AGENT_HEAD_RE = re.compile(r"^\s*\[\[\s*agent\s*\]\]\s*(#.*)?$")
 
@@ -3371,13 +3377,20 @@ def vote_job(vote_id, chat, sender, rec, choice, name, jid, a):
         if msg:
             send_text(OWNER, msg)
         return owner_add(vote_id, f"ANSWER to \"{rec['question']}\": {choice}. Relay: {msg or 'changed'}", None)
+    if rec["kind"] == "ping":  # #242: on_vote checked: our poll, in the owner chat, acts once
+        text = flag(a, "ping")
+        if not text or digest(text) != rec["draft"]:
+            return send_text(OWNER, f"That {name} ping is not waiting any more. Nothing was sent.")
+        if choice != "Send":
+            flag(a, "ping", "")
+            return send_text(OWNER, f"Dropped. Nothing was sent to {name}.")
+        return vote_queue(name, lambda: vote_send(vote_id, lambda: ping_send(name, rec["draft"])), vote_id)
     if rec["kind"] == "draft":
         draft = flag(a, "pending")
         if not draft or digest(draft) != rec["draft"]:
             return send_text(OWNER, f"That {name} draft is not waiting any more.")
         if choice == "Send":  # sending from here: a restart says "uncertain", never "not waiting" or a copy
-            send = (lambda: ping_send(name)) if a.get("lead_prefix") else (lambda: owner_command(name, "ok"))
-            return vote_queue(name, lambda: vote_send(vote_id, send), vote_id)
+            return vote_queue(name, lambda: vote_send(vote_id, lambda: owner_command(name, "ok")), vote_id)
         if choice == "Drop":
             flag(a, "pending", "")
             log_thread(a, f"AGENT (draft dropped by {CFG['owner']['name']})", draft)

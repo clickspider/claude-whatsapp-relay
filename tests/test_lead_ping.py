@@ -1,124 +1,149 @@
-"""#242 (Daniel 22 Nov 2026 09:32): '@@PING: <lead agent> | <text>' nudges a lead who stopped mid-intro.
-Only the owner's Send vote sends it, once per lead, never a second time."""
+"""#242 (Daniel 22 Nov 2026 09:32): '@@PING: <lead's agent> | <text>' nudges a lead who stopped mid-intro.
+Only the owner's Send vote sends it, once per lead, never a second time. Fixtures come from load_config and
+relay.lead_agent (r1 N5): the template has jid "" and lead_prefix; a lead's agent has a jid and lead_of."""
 import os, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import relay  # noqa: E402
 from test_batch_publish import Patch  # noqa: E402
+from test_config import write_cfg  # noqa: E402
+from test_leads import HOB  # noqa: E402
+
+LEAD_JID = "31612345678@s.whatsapp.net"
 
 
 class LeadPing(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.lead = {"name": "hob-316", "jid": "316@s.whatsapp.net", "dir": self.dir, "lead_prefix": "Hi Daniel",
-                     "timezone": "Europe/Amsterdam"}
-        self.contact = dict(self.lead, name="lara", jid="lara@s", lead_prefix="")
-        self.sent, self.notes, self.polls, self.order = [], [], {}, []
+        self.tmp = tempfile.TemporaryDirectory()
+        for n in ("hob", "bob"):
+            os.makedirs(os.path.join(self.tmp.name, "agents", n))
+            with open(os.path.join(self.tmp.name, "agents", n, "RULES.md"), "w") as f:
+                f.write(f"{n} rules")
+        self.cfg = relay.load_config(write_cfg(self.tmp.name, HOB))
+        self.cfg["paths"]["state_dir"] = self.tmp.name
+        self.cfg["ui"]["polls"] = True
+        self.hob = next(a for a in self.cfg["agents"] if a["name"] == "hob")
+        self.assertEqual(relay.validate(self.cfg)[0], [])  # the template as the config allows it
+        self.lead = relay.lead_agent(self.hob, LEAD_JID, "31612345678")  # a lead's agent, as the relay builds it
+        self.cfg["agents"].append(self.lead)
+        self.sent, self.notes, self.polls, self.logs = [], [], {}, []
 
-    def patch(self, polls_on=True, poll_id="P1"):
-        by = {a["name"]: (a["jid"], a) for a in (self.lead, self.contact)}
-        return Patch(CFG={"ui": {"polls": polls_on}, "owner": {"name": "Owner"}, "prompts": {}}, OWNER="own@s",
-                     by_name=lambda n: by.get(n, (None, None)),
-                     send_text=lambda c, t, **k: (self.sent.append((c, t)), self.order.append(("send", c))),
-                     agent_note=lambda n, t, dry=False: self.notes.append(t),
-                     api=lambda path, body: {"message_id": poll_id},
-                     polls=lambda u=None: self.polls.update(u or {}) or self.polls,
-                     log_thread=lambda *x, **k: None)
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def patch(self, poll_id="P1", **kw):
+        base = dict(CFG=self.cfg, OWNER="own@s",
+                    send_text=lambda c, t, **k: self.sent.append((c, t, relay.flag(self.lead, "pinged"))),
+                    agent_note=lambda n, t, dry=False: self.notes.append(t),
+                    api=lambda path, body: {"message_id": poll_id},
+                    polls=lambda u=None: self.polls.update(u or {}) or self.polls,
+                    log_thread=lambda a, who, text, *x, **k: self.logs.append((who, len(self.sent))))
+        return Patch(**(base | kw))
 
     def flag(self, key):
         return relay.flag(self.lead, key)
 
-    def test_proposal_shows_text_and_makes_one_poll(self):
+    def propose(self, text="hey, how far along is it?", **kw):
+        with self.patch(**kw):
+            relay.ping_gate_ask(f"{self.lead['name']} | {text}")
+
+    def vote(self, choice="Send", poll="P1"):
+        with self.patch(vote_queue=lambda n, fn, v: fn(), vote_send=lambda v, send: send()):
+            relay.vote_job("v1", "own@s", "own@s", self.polls[poll], choice, self.lead["name"],
+                           self.lead["jid"], self.lead)
+
+    def to_lead(self):
+        return [t for c, t, _ in self.sent if c == LEAD_JID]
+
+    def test_the_lead_gets_it_once_and_the_template_never(self):
         with self.patch():
-            relay.ping_gate_ask("hob-316 | hey, how far along is it?")
-        self.assertEqual(self.flag("pending"), "hey, how far along is it?")
-        self.assertEqual(self.sent, [("own@s", "📝 Ping for hob-316 (one only, never a second):\n\nhey, how far along is it?")])
-        self.assertEqual(self.polls["P1"]["kind"], "draft")
-        self.assertEqual(self.polls["P1"]["draft"], relay.digest("hey, how far along is it?"))
-        self.assertTrue(self.flag("ping-at"))
+            relay.ping_gate_ask("hob | hey")
+        self.assertIn("not a lead's own agent", self.notes[-1])
+        self.propose()
+        self.assertEqual(self.polls["P1"]["kind"], "ping")
+        self.assertEqual(self.sent[-1][:2], ("own@s", "📝 Ping for hob-31612345678 (one only, never a second):\n\n"
+                                                      "hey, how far along is it?"))
+        self.vote()
+        self.assertEqual(self.to_lead(), ["hey, how far along is it?"])
+        self.assertTrue(self.sent[-1][2])  # 'pinged' was on disk before the send
+        self.assertEqual(self.logs[-1], ("AGENT (ping, sent after Owner's vote)", len(self.sent)))  # N4: logged after
+        self.propose(poll_id="P2")
+        self.assertIn("one ping only", self.notes[-1])
+        self.assertNotIn("P2", self.polls)
+        relay.flag(self.lead, "ping", "stray")  # a slot that came back anyway: still never a second send
+        with self.patch():
+            relay.ping_send(self.lead["name"], relay.digest("stray"))
+        self.assertEqual(len(self.to_lead()), 1)
+
+    def test_a_typed_ok_never_sends_a_ping(self):
+        self.propose()
+        with self.patch():
+            relay.owner_command(self.lead["name"], "ok")
+        self.assertEqual(self.to_lead(), [])
+        self.assertEqual(self.flag("ping"), "hey, how far along is it?")
+
+    def test_drop_and_a_changed_text_send_nothing(self):
+        self.propose()
+        self.vote("Drop")
+        self.assertEqual((self.to_lead(), self.flag("ping")), ([], None))
+        self.propose("first", poll_id="P1")
+        relay.flag(self.lead, "ping", "second")  # the slot changed after the vote was asked
+        self.vote()
+        self.assertEqual(self.to_lead(), [])
+        self.assertIn("not waiting any more", self.sent[-1][1])
+        with self.patch():
+            relay.ping_send(self.lead["name"], relay.digest("first"))  # the queued job re-checks the hash
+        self.assertEqual(self.to_lead(), [])
+        self.assertIsNone(self.flag("pinged"))
 
     def test_refused_proposals_change_nothing(self):
-        cases = [("nobody | hi", "no such agent"), ("lara | hi", "not a lead agent"), ("hob-316 |  ", "no text"),
-                 ("hob-316 | " + "x" * 501, "over 500")]
-        for line, why in cases:
+        for line, why in (("nobody | hi", "no such agent"), ("bob | hi", "not a lead's own agent"),
+                          (f"{self.lead['name']} |  ", "no text"), (f"{self.lead['name']} | " + "x" * 501, "over 500")):
             with self.patch():
                 relay.ping_gate_ask(line)
             self.assertIn(why, self.notes[-1])
-        relay.flag(self.lead, "pinged", "2026-11-22 09:40")
-        with self.patch():
-            relay.ping_gate_ask("hob-316 | hi")
-        self.assertIn("one ping only", self.notes[-1])
-        relay.flag(self.lead, "pinged", "")
-        relay.flag(self.lead, "pending", "old draft")
-        with self.patch():
-            relay.ping_gate_ask("hob-316 | hi")
-        self.assertIn("already waits", self.notes[-1])
-        relay.flag(self.lead, "pending", "")
-        with self.patch(polls_on=False):
-            relay.ping_gate_ask("hob-316 | hi")
+        self.cfg["ui"]["polls"] = False
+        self.propose()
         self.assertIn("polls are off", self.notes[-1])
-        with self.patch(poll_id=None):
-            relay.ping_gate_ask("hob-316 | hi")
-        self.assertIsNone(self.flag("pending"))  # no poll made: nothing waits
-        self.assertEqual((self.polls, [c for c, _ in self.sent if c != "own@s"]), ({}, []))
+        self.cfg["ui"]["polls"] = True
+        self.propose(poll_id=None)
+        self.assertIsNone(self.flag("ping"))  # no poll made: nothing waits
+        self.assertEqual((self.polls, self.to_lead()), ({}, []))
 
-    def test_send_once_and_pinged_before_the_send(self):
-        relay.flag(self.lead, "pending", "hey")
-        relay.flag(self.lead, "ping-at", "2026-11-22 09:40")
-        relay.flag(self.lead, "last-in", "2026-11-21 14:50")
-        seen = []
-        with self.patch(), Patch(send_text=lambda c, t, **k: (seen.append((c, t, self.flag("pinged"))))):
-            relay.ping_send("hob-316")
-            relay.ping_send("hob-316")
-        self.assertEqual(seen[0][:2], ("316@s.whatsapp.net", "hey"))
-        self.assertTrue(seen[0][2])  # pinged was on disk before the send
-        self.assertEqual(seen[1][0], "own@s")  # the second call sends nothing to the lead
-        self.assertIn("Nothing was sent", seen[1][1])
-        relay.flag(self.lead, "pending", "hey again")  # a stray draft after the ping: still never a second one
-        with self.patch(), Patch(send_text=lambda c, t, **k: seen.append((c, t, None))):
-            relay.ping_send("hob-316")
-        self.assertEqual(seen[2][0], "own@s")
+    def test_one_waiting_ping_blocks_a_second_but_a_stale_slot_does_not(self):
+        self.propose()
+        self.propose("again", poll_id="P2")
+        self.assertIn("already waits", self.notes[-1])
+        self.polls.clear()  # r1 N1: a crash after the slot and before the poll record
+        self.propose("again", poll_id="P3")
+        self.assertEqual(self.flag("ping"), "again")
+        self.assertIn("P3", self.polls)
 
     def test_not_sent_when_the_lead_wrote_after_the_proposal(self):
-        for last_in in ("2026-11-22 09:41", "2026-11-22 09:40"):  # same minute counts too
-            relay.flag(self.lead, "pending", "hey")
-            relay.flag(self.lead, "ping-at", "2026-11-22 09:40")
-            relay.flag(self.lead, "last-in", last_in)
+        for last_in in ("2099-01-01 00:00", None):  # None: same minute as the proposal counts too
+            self.propose(poll_id="P1")
+            relay.flag(self.lead, "last-in", last_in or self.flag("ping-at"))
             self.sent = []
-            with self.patch():
-                relay.ping_send("hob-316")
-            self.assertEqual([c for c, _ in self.sent], ["own@s"])
-            self.assertIn("NOT sent", self.sent[0][1])
-            self.assertIsNone(self.flag("pending"))
-            self.assertIsNone(self.flag("pinged"))
+            self.vote()
+            self.assertEqual(self.to_lead(), [])
+            self.assertIn("NOT sent", self.sent[-1][1])
+            self.assertEqual((self.flag("ping"), self.flag("pinged")), (None, None))
+            relay.flag(self.lead, "last-in", "")
 
-    def test_send_vote_on_a_lead_goes_to_ping_send(self):
-        relay.flag(self.lead, "pending", "hey")
-        calls = []
-        rec = {"kind": "draft", "draft": relay.digest("hey"), "question": "q"}
-        with self.patch(), Patch(vote_queue=lambda n, fn, v: fn(), vote_send=lambda v, send: send(),
-                                 ping_send=lambda n: calls.append(("ping", n)),
-                                 owner_command=lambda n, arg: calls.append(("ok", n))):
-            relay.vote_job("v1", "own@s", "own@s", rec, "Send", "hob-316", self.lead["jid"], self.lead)
-            relay.flag(self.contact, "pending", "hey")  # same dir in this test; a contact still uses /name ok
-            relay.vote_job("v2", "own@s", "own@s", rec, "Send", "lara", self.contact["jid"], self.contact)
-        self.assertEqual(calls, [("ping", "hob-316"), ("ok", "lara")])
-
-    def test_typed_ok_never_sends_a_ping(self):
-        relay.flag(self.lead, "pending", "hey")
-        with self.patch():
-            relay.owner_command("hob-316", "ok")
-        self.assertEqual([c for c, _ in self.sent], ["own@s"])
-        self.assertEqual(self.flag("pending"), "hey")
-
-    def test_coordinator_marker_is_taken_out_of_the_answer(self):
-        self.assertEqual(relay.take_contacts("hi\n@@PING: hob-316 | hey\nbye", relay.PING_RE),
-                         ("hi\nbye", ["hob-316 | hey"]))
-        self.assertIn("'@@PING: <lead agent name> | <the exact text>'", relay.CONTACT_RULES)
+    def test_coordinator_send_hands_the_line_to_the_gate(self):  # r1 N2
+        got, out = [], []
+        self.cfg["threads"]["enabled"] = False
+        with self.patch(ping_gate_ask=got.append, mail_gate_ask=lambda: None,
+                        send_text=lambda c, t, **k: out.append(t), mark_sending=lambda *x: None):
+            relay.coordinator_send(f"done\n@@PING: {self.lead['name']} | hey", "x")
+        self.assertEqual(got, [f"{self.lead['name']} | hey"])
+        self.assertEqual(out, ["done"])
+        self.assertIn("'@@PING: <the lead's agent, <template>-<number>> | <the exact text>'", relay.CONTACT_RULES)
 
     def test_agents_cannot_write_the_ping_flags(self):
-        self.assertIn("pinged", relay.STATE_FLAGS)
-        self.assertIn("ping-at", relay.STATE_FLAGS)
+        denies = " ".join(relay.agent_write_denies(self.lead))
+        for f in ("ping", "ping-at", "pinged"):
+            self.assertIn(os.path.join(self.lead["dir"], f), denies)
 
 
 if __name__ == "__main__":
