@@ -110,11 +110,18 @@ class LeadPing(unittest.TestCase):
         self.assertIsNone(self.flag("ping"))  # no poll made: nothing waits
         self.assertEqual((self.polls, self.to_lead()), ({}, []))
 
+    def test_slot_is_written_before_the_poll(self):  # r2 N2
+        seen = []
+        self.propose(api=lambda path, body: seen.append(self.flag("ping")) or {"message_id": "P1"})
+        self.assertEqual(seen, ["hey, how far along is it?"])
+
     def test_one_waiting_ping_blocks_a_second_but_a_stale_slot_does_not(self):
         self.propose()
         self.propose("again", poll_id="P2")
         self.assertIn("already waits", self.notes[-1])
-        self.polls.clear()  # r1 N1: a crash after the slot and before the poll record
+        self.polls.clear()  # r1 N1: a crash after the slot and before the poll record; r2 N1: other records stay
+        self.polls.update({"A": {"kind": "ping", "agent": self.lead["name"], "done": True},
+                           "B": {"kind": "ping", "agent": "hob-999"}, "C": {"kind": "ask", "agent": self.lead["name"]}})
         self.propose("again", poll_id="P3")
         self.assertEqual(self.flag("ping"), "again")
         self.assertIn("P3", self.polls)
@@ -141,9 +148,9 @@ class LeadPing(unittest.TestCase):
         self.assertIn("'@@PING: <the lead's agent, <template>-<number>> | <the exact text>'", relay.CONTACT_RULES)
 
     def test_agents_cannot_write_the_ping_flags(self):
-        denies = " ".join(relay.agent_write_denies(self.lead))
+        denies = relay.agent_write_denies(self.lead)  # r2 N3: the list, not a joined string ("ping" is in "ping-at")
         for f in ("ping", "ping-at", "pinged"):
-            self.assertIn(os.path.join(self.lead["dir"], f), denies)
+            self.assertIn(f"Write(/{os.path.join(self.lead['dir'], f)})", denies)
 
 
 if __name__ == "__main__":
