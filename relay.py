@@ -3681,8 +3681,11 @@ def agent_note(name, note, dry=False):
     send_text(OWNER, f"🔔 {name}: {note}")
 
 
-def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
-    """Route the agent's answer: to the chat, or held for the owner, plus notes to the owner."""
+def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False, state=None):
+    """Route the agent's answer: to the chat, or held for the owner, plus notes to the owner.
+    state (a dict, #242 gate F-2): gets "held" = True when the answer did not go out as written (held for the
+    owner, or nothing sent because of a refused file or a work-report cut)."""
+    state = {} if state is None else state
     out, emoji = take_react(apply_fixes(OWNER if dry else jid, out))
     out = SKIP_RE.sub("", out).strip()
     body, m = parse(out)
@@ -3712,6 +3715,7 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
                          + (". Have it resend with the right markers." if dropped else ". Send it yourself if it is right."), dry)
         # after the note (r3 F1): a crash before the receipt re-runs the turn, never loses it. At-least-once on
         # purpose (r4 F3): the owner side can then get this note twice, or this note and then a real send.
+        state["held"] = True
         return sending_text(refs, "")
     held = (m["HOLD"] or a["trust"] == "draft" or hold or unsure) and allow_hold
     if not held:  # a held draft is not reviewed yet: its reaction never goes out
@@ -3734,6 +3738,7 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False):
             agent_note(name, f"NOTHING was sent to {name}: its whole answer looked like a work report.", dry)
         return sending_text(refs, "")
     if held:
+        state["held"] = True
         flag(a, "pending", body)
         log_thread(a, f"AGENT (held for {owner})", body, m["EN"], dry)
         send_text(OWNER, f"📝 Draft for {name}, held for your OK.\nEN: {m['EN'] or '(no gist)'}\n\n{body}\n\n"
@@ -3921,12 +3926,19 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
             flag(a, "book-request", books[0])  # r3 N2: never for a chat that already has a booking
     mark_sending(msg_id)
     try:
+        state = {}
         try:
-            deliver(jid, a, out, dry, refs=refs)
+            deliver(jid, a, out, dry, refs=refs, state=state)
         except Exception:  # r3 N1: a send error (no crash) never leaves a request for a booking days later
             if books and not dry:
                 flag(a, "book-request", "")
             raise
+        if books and state.get("held"):  # gate F-2: the answer did not go out as written, so nothing is booked
+            if not dry:
+                flag(a, "book-request", "")
+            agent_note(a["name"], f"@@BOOK ignored: its answer was held or not sent, so nothing is booked: "
+                                  f"{books[0][:160]}", dry)
+            books = []
         for line in books:
             book_run(jid, a, line, dry)
     finally:
@@ -4928,7 +4940,8 @@ def book_run(jid, a, line, dry=False):
 
 def book_recover(a):
     """At start (main_loop, after resume_jobs): a booking request that did not end normally.
-    No 'booked' = nothing was posted: run it again. '(pending)' or '(unknown…)' = the POST may have gone out:
+    No 'booked' = nothing was posted: one owner note, never a booking (gate F-1). '(pending)' or '(unknown…)' =
+    the POST may have gone out:
     unknown, the owner checks, never a second POST. A plain label = booked, but the lead's confirmation or the
     owner's note may be lost. The request is cleared only after the lines went out (a send that fails raises, and
     the request waits for the next start). At least once on purpose: a line can come twice, never zero times."""
@@ -4936,9 +4949,10 @@ def book_recover(a):
     if not line or not booking_template(a):
         return flag(a, "book-request", "") if line else None
     done = flag(a, "booked") or ""
-    if not done:
-        return enqueue(a["name"], lambda: book_run(a["jid"], a, line))
-    if done.endswith(")"):
+    if not done:  # gate F-1: never book blind after a restart (a /stop, pause or live = false may be why)
+        agent_note(a["name"], f"A call booking was cut by a restart and NOT made: {line[:160]}. Ask them again "
+                              f"if it is still wanted.")
+    elif done.endswith(")"):
         book_unknown(a["jid"], a, done.rsplit(" (", 1)[0], "the relay restarted during the booking")
     else:
         agent_note(a["name"], f"Call booked +{a.get('lead_number', '')}: {done}. The relay restarted right after, "
@@ -4988,6 +5002,8 @@ def book_call(jid, a, line, dry=False):
         return agent_note(a["name"], f"@@BOOK ignored, this agent has no booking: {line[:120]}", dry)
     if t["trust"] != "reply":  # r1 F3: a draft agent never books on its own
         return agent_note(a["name"], f"@@BOOK ignored: booking needs trust = reply: {line[:120]}", dry)
+    if not (a["live"] and t["live"]) or flag(a, "paused") is not None or flag(t, "paused") is not None:
+        return agent_note(a["name"], f"@@BOOK ignored: the agent is off or paused: {line[:120]}", dry)  # gate F-1
     if flag(a, "booked"):
         return agent_note(a["name"], f"@@BOOK ignored, a call is already booked here ({flag(a, 'booked')}).", dry)
     parts = [p.strip() for p in line.split("|")]
@@ -5026,7 +5042,9 @@ def book_call(jid, a, line, dry=False):
             "eventTypeSlug": slug, "attendee": {"name": name or f"+{a.get('lead_number', '')}", "email": email,
                                                 "timeZone": book_tz(t), "language": "en"}}
     try:
-        d = cal_api("bookings", body=body, version=CAL_BOOK_VERSION).get("data")
+        r = cal_api("bookings", body=body, version=CAL_BOOK_VERSION)
+        r = r if isinstance(r, dict) else {}
+        d = r.get("data")
     except urllib.error.HTTPError as e:
         if not 400 <= e.code < 500 or e.code == 408:  # r1 F2: a 5xx or 408 may come after the booking was made
             return book_unknown(jid, a, label, f"cal.com answered HTTP {e.code}", email)
@@ -5037,7 +5055,9 @@ def book_call(jid, a, line, dry=False):
     except Exception as e:  # r1 F4: network, a cut-off reply, bad JSON: maybe booked. Never a second try
         return book_unknown(jid, a, label, repr(e)[:200], email)
     d = d[0] if isinstance(d, list) and d else d  # r1 F4: a recurring event answers with a list
-    d = d if isinstance(d, dict) else {}
+    if not (r.get("status") == "success" and isinstance(d, dict) and d.get("uid")):  # gate F-3
+        return book_unknown(jid, a, label, f"cal.com answered without status success and a booking uid: "
+                                           f"{json.dumps(r)[:200]}", email)
     meet = next((v for v in (d.get("location"), d.get("meetingUrl")) if isinstance(v, str)
                  and v.startswith("https://")), "")
     flag(a, "booked", label)

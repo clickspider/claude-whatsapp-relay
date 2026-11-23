@@ -51,7 +51,7 @@ class Booking(unittest.TestCase):
         self.flag_at_post = relay.flag(self.lead, "booked")
         if self.err:
             raise self.err
-        return {"data": {"meetingUrl": "https://meet.google.com/abc-defg-hij"}}
+        return {"status": "success", "data": {"uid": "u1", "meetingUrl": "https://meet.google.com/abc-defg-hij"}}
 
     def run_book(self, line, dry=False):
         with Patch(CFG=self.cfg, OWNER="own@s", cal_api=self.cal,
@@ -225,9 +225,13 @@ class Booking(unittest.TestCase):
         line = f"{at(2, 10).isoformat()} | a@b.co | A"
         relay.flag(self.lead, "book-request", line)  # crash before the POST: no 'booked'
         ran = []
-        with Patch(CFG=self.cfg, enqueue=lambda k, fn: ran.append(k)):
+        with Patch(CFG=self.cfg, cal_api=self.cal, enqueue=lambda k, fn: ran.append(k),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t)):
             relay.book_recover(self.lead)
-        self.assertEqual(ran, [self.lead["name"]])
+        self.assertEqual((ran, self.posts), ([], []))  # gate F-1: never booked blind after a restart
+        self.assertIn("cut by a restart and NOT made", self.notes[-1])
+        self.assertIsNone(relay.flag(self.lead, "book-request"))
+        relay.flag(self.lead, "book-request", line)
         relay.flag(self.lead, "booked", "tue 24 nov 10:00 amsterdam time (pending)")  # crash after it
         with Patch(CFG=self.cfg, OWNER="own@s", send_text=lambda c, t, **k: self.sent.append((c, t)),
                    agent_note=lambda n, t, dry=False: self.notes.append(t)):
@@ -295,7 +299,8 @@ class Booking(unittest.TestCase):
         def cal(path, params=None, body=None, version=""):
             if path == "slots":
                 return orig(path, params)
-            return {"data": [{"location": "https://meet.google.com/new-link", "meetingUrl": "https://old"}]}
+            return {"status": "success",
+                    "data": [{"uid": "u2", "location": "https://meet.google.com/new-link", "meetingUrl": "https://old"}]}
         self.cal = cal
         self.run_book(f"{at(2, 10).isoformat()} | anna@example.com | Anna")
         self.assertIn("meet: https://meet.google.com/new-link", self.to_lead()[-1])
@@ -309,6 +314,85 @@ class Booking(unittest.TestCase):
         with Patch(CFG=self.cfg, agent_note=lambda n, t, dry=False: self.notes.append(t)):
             for m in ("@@ BOOK: x", "\uff20\uff20\uff22\uff2f\uff2f\uff2b: x", "@@_BOOK: x", "@@B OOK: x"):
                 self.assertEqual(relay.book_take(self.lead, m, False), ("", []), m)
+
+
+    def test_gate_f1_off_or_paused_never_books(self):
+        line = f"{at(2, 10).isoformat()} | a@b.co | A"
+        for setup in (lambda: relay.flag(self.hob, "paused", "x"), lambda: relay.flag(self.lead, "paused", "x"),
+                      lambda: self.hob.update(live=False), lambda: self.lead.update(live=False)):
+            relay.flag(self.hob, "paused", "")
+            relay.flag(self.lead, "paused", "")
+            self.hob["live"] = self.lead["live"] = True
+            setup()
+            self.run_book(line)
+            self.assertIn("off or paused", self.notes[-1])
+        self.assertEqual((self.posts, self.to_lead()), ([], []))
+
+    def test_gate_f1_stop_then_restart_books_nothing(self):
+        relay.flag(self.lead, "book-request", f"{at(2, 10).isoformat()} | a@b.co | A")  # left by a /stop or restart
+        with Patch(CFG=self.cfg, cal_api=self.cal, enqueue=lambda k, fn: fn(),
+                   send_text=lambda c, t, **k: self.sent.append((c, t)),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            relay.book_recover_all()
+        self.assertEqual((self.posts, self.to_lead()), ([], []))
+
+    def test_gate_f2_an_answer_deliver_held_books_nothing(self):
+        booked = []
+        def held(j, a, out, dry, state=None, **k):
+            state["held"] = True
+        with Patch(CFG=self.cfg, OWNER="own@s", cal_api=self.cal, log_thread=lambda *x, **k: None,
+                   run_agent=lambda a, p: f"I've updated the lead file.\n@@BOOK: {at(2, 10).isoformat()} | a@b.co | A",
+                   deliver=held, mark_sending=lambda *x: None, lead_sync=lambda a: None,
+                   book_call=lambda *x, **k: booked.append(x), resume_note=lambda m: "",
+                   agent_note=lambda n, t, dry=False: self.notes.append(t), media_text=lambda a, c, m, t, mt: t):
+            relay.contact_turn(LEAD_JID, self.lead, "m1", "tue 10", None)
+        self.assertEqual(booked, [])
+        self.assertIn("held or not sent", self.notes[-1])
+        self.assertIsNone(relay.flag(self.lead, "book-request"))
+
+    def test_gate_f2_real_deliver_reports_a_hold(self):
+        st = {}
+        with Patch(CFG=self.cfg, OWNER="own@s", send_text=lambda c, t, **k: self.sent.append((c, t)),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t), log_thread=lambda *x, **k: None,
+                   ask=lambda *x, **k: None, sending_text=lambda *x: None):
+            relay.deliver(LEAD_JID, self.lead, "@@HOLD\nsee you then", False, state=st)
+        self.assertTrue(st.get("held"))
+        self.assertEqual(self.to_lead(), [])
+
+    def test_gate_f3_a_2xx_without_success_and_uid_is_unknown(self):
+        for answer in ({"status": "error", "error": {"message": "x"}}, {}, {"data": None},
+                       {"status": "success", "data": {"meetingUrl": "https://meet.google.com/x"}}):
+            relay.flag(self.lead, "booked", "")
+            relay.flag(self.hob, "bookings-day", "")  # 4 tries: below the daily cap each time
+            orig = self.cal
+            self.cal = lambda path, params=None, body=None, version="", answer=answer, orig=orig: (
+                orig(path, params) if path == "slots" else answer)
+            self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
+            self.cal = orig
+            self.assertIn("unknown", relay.flag(self.lead, "booked"), answer)
+            self.assertIn("will confirm", self.to_lead()[-1])
+        self.assertFalse(any(t.startswith("booked:") for t in self.to_lead()))
+
+    def test_gate_f5_n1_n2_and_name_cleaning(self):
+        def boom(*x, **k):
+            raise OSError("send failed")
+        base = dict(CFG=self.cfg, OWNER="own@s", cal_api=self.cal, log_thread=lambda *x, **k: None,
+                    run_agent=lambda a, p: f"@@BOOK: {at(2, 10).isoformat()} | a@b.co | A",
+                    mark_sending=lambda *x: None, lead_sync=lambda a: None, resume_note=lambda m: "",
+                    agent_note=lambda n, t, dry=False: self.notes.append(t), media_text=lambda a, c, m, t, mt: t)
+        with Patch(**base, deliver=boom):  # N1: a send error clears the request
+            with self.assertRaises(OSError):
+                relay.contact_turn(LEAD_JID, self.lead, "m1", "tue 10", None)
+        self.assertIsNone(relay.flag(self.lead, "book-request"))
+        relay.flag(self.lead, "booked", "tue 24 nov 10:00 amsterdam time")
+        seen = []  # N2: an already booked chat never gets a request on disk
+        with Patch(**base, deliver=lambda j, a, out, dry, **k: seen.append(relay.flag(a, "book-request")),
+                   book_call=lambda *x, **k: None):
+            relay.contact_turn(LEAD_JID, self.lead, "m1", "tue 10", None)
+        self.assertEqual(seen, [None])
+        relay.flag(self.lead, "booked", "")
+        self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A<script>x</script>")
+        self.assertEqual(self.posts[-1][0]["attendee"]["name"], "A script x script")
 
 
 if __name__ == "__main__":
