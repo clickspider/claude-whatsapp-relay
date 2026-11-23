@@ -36,7 +36,7 @@ class Booking(unittest.TestCase):
         relay._slots.clear()
         self.free = [at(2, 9, 30), at(2, 10), at(2, 13, 30), at(2, 16, 30), at(2, 16, 45), at(3, 11), at(4, 14),
                      at(5, 10)]
-        self.posts, self.sent, self.notes, self.fail = [], [], [], None
+        self.posts, self.sent, self.notes, self.err = [], [], [], None
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -48,8 +48,9 @@ class Booking(unittest.TestCase):
                 out.setdefault(f"{s:%Y-%m-%d}", []).append({"start": s.isoformat()})
             return {"data": out, "status": "success"}
         self.posts.append((body, version))
-        if self.fail:
-            raise self.fail
+        self.flag_at_post = relay.flag(self.lead, "booked")
+        if self.err:
+            raise self.err
         return {"data": {"meetingUrl": "https://meet.google.com/abc-defg-hij"}}
 
     def run_book(self, line, dry=False):
@@ -95,13 +96,15 @@ class Booking(unittest.TestCase):
     def test_books_once_and_confirms_with_meet(self):
         self.run_book(f"{at(2, 10).isoformat()} | anna@example.com | Anna Builder")
         body, version = self.posts[0]
-        self.assertEqual(version, "2024-08-13")
+        self.assertEqual(version, relay.CAL_BOOK_VERSION)
         self.assertEqual(body["start"], at(2, 10).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
         self.assertEqual((body["username"], body["eventTypeSlug"]), ("dan-x", "quickchat"))
         self.assertEqual(body["attendee"], {"name": "Anna Builder", "email": "anna@example.com",
                                             "timeZone": "Europe/Amsterdam", "language": "en"})
         self.assertIn("meet: https://meet.google.com/abc-defg-hij", self.to_lead()[0])
         self.assertIn("Call booked +31612345678 Anna Builder", self.notes[-1])
+        self.assertTrue(self.flag_at_post.endswith("(pending)"))  # on disk BEFORE the POST: at most once
+        self.assertEqual(relay.flag(self.hob, "bookings-day"), f"{relay.agent_now(self.hob):%Y-%m-%d} 1")
         self.run_book(f"{at(3, 11).isoformat()} | anna@example.com | Anna")  # a second one: never
         self.assertEqual(len(self.posts), 1)
         self.assertIn("already booked", self.notes[-1])
@@ -118,7 +121,7 @@ class Booking(unittest.TestCase):
         self.assertIn("send your email", self.to_lead()[0])
 
     def test_refused_booking_sends_the_link_once(self):
-        self.fail = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"slot taken"))
+        self.err = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"slot taken"))
         self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
         self.assertEqual(self.to_lead(), ["easiest is to grab a slot here: https://cal.com/dan-x/quickchat"])
         self.assertIsNone(relay.flag(self.lead, "booked"))  # nothing booked: a later pick may try again
@@ -127,7 +130,7 @@ class Booking(unittest.TestCase):
         self.assertIn("the link was sent before", self.notes[-1])
 
     def test_unknown_result_never_books_again(self):
-        self.fail = TimeoutError("timed out")
+        self.err = TimeoutError("timed out")
         self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
         self.assertIn("unknown", relay.flag(self.lead, "booked"))
         self.assertIn("Check the calendar", self.notes[-1])
@@ -151,6 +154,88 @@ class Booking(unittest.TestCase):
             relay.book_call(bob["jid"], bob, "link")
             self.assertEqual(relay.booking_prompt(bob), "")
         self.assertIn("no booking", self.notes[-1])
+
+    def test_a_5xx_or_408_is_unknown_never_refused(self):
+        for code in (502, 408):
+            relay.flag(self.lead, "booked", "")
+            self.err = urllib.error.HTTPError("u", code, "x", {}, io.BytesIO(b""))
+            self.addCleanup(self.err.close)
+            self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
+            self.assertIn("unknown", relay.flag(self.lead, "booked"))
+            self.assertIn("will confirm the time", self.to_lead()[-1])
+        self.assertNotIn("cal.com/", " ".join(self.to_lead()))
+
+    def test_a_cut_off_reply_is_unknown_and_slots_errors_never_raise(self):
+        import http.client
+        self.err = http.client.IncompleteRead(b"")
+        self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
+        self.assertIn("unknown", relay.flag(self.lead, "booked"))
+        self.assertIn("not confirmed yet", self.prompt())
+        relay._slots.clear()
+        with Patch(CFG=self.cfg, cal_api=lambda *x, **k: (_ for _ in ()).throw(http.client.IncompleteRead(b""))):
+            self.assertIsNone(relay.free_slots(self.hob))
+
+    def test_two_hours_ahead_and_fresh_skips_the_cache(self):
+        self.free = [datetime.datetime.now(AMS) + datetime.timedelta(minutes=30)] + self.free
+        with Patch(CFG=self.cfg, cal_api=self.cal):
+            first = relay.free_slots(self.hob)
+            self.assertNotIn(self.free[0], first)
+            self.free = [at(2, 10)]
+            self.assertEqual(relay.free_slots(self.hob), first)  # cached
+            self.assertEqual(relay.free_slots(self.hob, fresh=True), [at(2, 10)])
+
+    def test_draft_template_or_held_answer_never_books(self):
+        self.hob["trust"] = "draft"
+        self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
+        self.assertEqual(self.posts, [])
+        self.assertIn("trust = reply", self.notes[-1])
+        bad = relay.load_config(write_cfg(self.tmp.name, CONF.replace('trust = "reply"', 'trust = "draft"', 1)))
+        self.assertTrue(any("booking needs trust" in e for e in relay.validate(bad)[0]))
+        with Patch(CFG=self.cfg, agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            out, books = relay.book_take(self.lead, "ok\n@@BOOK: x | a@b.co", True)
+        self.assertEqual((out, books), ("ok", []))
+        self.assertIn("held for the owner", self.notes[-1])
+
+    def test_a_marker_not_at_line_start_is_dropped(self):
+        with Patch(CFG=self.cfg, agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            out, books = relay.book_take(self.lead, "great\n\u200f@@BOOK: x | a@b.co\nsure `@@BOOK: y`", False)
+        self.assertEqual((out, books), ("great", []))  # an RLM before it: not at the start either
+        self.assertIn("not at the start", self.notes[-1])
+
+    def test_gate_refuses_booking_on_a_contact(self):
+        f, _, _ = relay.parse_contact("carl | 972501112233 | booking=dan-x/quickchat")
+        self.assertIn("booking work only on a lead agent", " ".join(relay.check_contact(f, self.cfg)))
+        bad = relay.load_config(write_cfg(self.tmp.name, CONF + '[[agent]]\nname = "carl"\njid = "972501112233@s.whatsapp.net"\nbooking = "a/b"\n'))
+        self.assertTrue(any("booking works only on a lead agent" in e for e in relay.validate(bad)[0]))
+
+    def test_contact_turn_wires_prompt_take_and_book(self):
+        seen, booked, delivered = [], [], []
+        with Patch(CFG=self.cfg, OWNER="own@s", cal_api=self.cal, log_thread=lambda *x, **k: None,
+                   run_agent=lambda a, p: seen.append(p) or f"@@BOOK: {at(2, 10).isoformat()} | a@b.co | A\n@@BOOK: second",
+                   deliver=lambda j, a, out, dry, **k: delivered.append(out), mark_sending=lambda *x: None,
+                   book_call=lambda j, a, line, dry=False: booked.append((line, relay.flag(a, "book-request"))),
+                   lead_sync=lambda a: None, resume_note=lambda m: "", media_text=lambda a, c, m, t, mt: t):
+            relay.contact_turn(LEAD_JID, self.lead, "m1", "tuesday 10 works, a@b.co", None)
+        self.assertIn("CALL BOOKING", seen[0])
+        self.assertEqual(delivered, [""])  # the marker never reaches deliver (the chat)
+        self.assertEqual(booked, [(f"{at(2, 10).isoformat()} | a@b.co | A", f"{at(2, 10).isoformat()} | a@b.co | A")])
+        self.assertIsNone(relay.flag(self.lead, "book-request"))  # cleared after the booking ran
+
+    def test_restart_finishes_or_flags_a_cut_off_booking(self):
+        line = f"{at(2, 10).isoformat()} | a@b.co | A"
+        relay.flag(self.lead, "book-request", line)  # crash before the POST: no 'booked'
+        ran = []
+        with Patch(CFG=self.cfg, enqueue=lambda k, fn: ran.append(k)):
+            relay.book_recover(self.lead)
+        self.assertEqual(ran, [self.lead["name"]])
+        relay.flag(self.lead, "booked", "tue 24 nov 10:00 amsterdam time (pending)")  # crash after it
+        with Patch(CFG=self.cfg, OWNER="own@s", send_text=lambda c, t, **k: self.sent.append((c, t)),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            relay.book_recover(self.lead)
+        self.assertIn("unknown", relay.flag(self.lead, "booked"))
+        self.assertIn("will confirm", self.to_lead()[-1])
+        self.assertIn("Check the calendar", self.notes[-1])
+        self.assertIsNone(relay.flag(self.lead, "book-request"))
 
 
 if __name__ == "__main__":

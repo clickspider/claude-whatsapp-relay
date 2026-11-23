@@ -291,6 +291,8 @@ def validate(cfg):
                 err.append(f"agent {n}: {LEAD_ALSO_ERR}")
             if a["booking"] and not BOOKING_RE.fullmatch(str(a["booking"])):
                 err.append(f"agent {n}: {BOOKING_ERR}")
+            if a["booking"] and a["trust"] != "reply":
+                err.append(f"agent {n}: booking needs trust = \"reply\" (a draft agent never books on its own).")
             if a["trigger"] != "all" or a["inbox"] or a["checkins"] or a["self_per_day"]:
                 err.append(f"agent {n}: a lead agent needs trigger = \"all\" and no inbox, checkins or self_per_day.")
             v = a["leads_per_day"]
@@ -569,7 +571,7 @@ def agent_args(cfg, a, sid, new):
 
 LIMIT_FLAGS = ("turns", "turns-told", "trial-start", "trial-told", "trial-warned", "trial-ended")
 # Every flag() file. tests/test_audit168.py checks that each flag(a, "<key>") in this file is listed here.
-STATE_FLAGS = LIMIT_FLAGS + ("booked", "bookings-day", "call-link", "leads-told", "last-in", "next-checkin", "paused", "pending", "ping", "ping-at", "pinged",
+STATE_FLAGS = LIMIT_FLAGS + ("book-request", "book-said", "booked", "bookings-day", "call-link", "leads-told", "last-in", "next-checkin", "paused", "pending", "ping", "ping-at", "pinged",
                              "reminders", "self-sent", "session-id")
 # Files a Claude session loads as instructions or settings (the owner's sessions read the dossier too).
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md")
@@ -2902,6 +2904,8 @@ def check_contact(f, cfg):
     for k in ("trust", "trigger"):
         if k not in f:
             err.append(f"{k} is missing")
+    if f.get("booking") and f.get("trust") != "reply":
+        err.append("booking needs trust=reply")
     if NAME_RE.match(n) and not os.path.isfile(os.path.join(cfg["paths"]["agents_dir"], n, "RULES.md")):
         err.append(f"write {os.path.join(cfg['paths']['agents_dir'], n, 'RULES.md')} first")
     return err + check_values(f)
@@ -3199,6 +3203,8 @@ def config_now(name, changes, cfg, text):
         err.append("lead_also works only on a lead agent (with lead_prefix)")
     if changes.get("booking") and not changes.get("lead_prefix", a["lead_prefix"]):
         err.append("booking works only on a lead agent (with lead_prefix)")
+    if changes.get("booking", a["booking"]) and changes.get("trust", a["trust"]) != "reply":
+        err.append("booking needs trust=reply")
     raw = next((x for x in tomllib.loads(text).get("agent", []) if x.get("name") == name), {})
     return err, a, {k: raw.get(k) for k in changes}
 
@@ -3908,12 +3914,14 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
         note += CFG["prompts"]["reaction"] + "\n"
     # a contact never sees the limit line (#204): the job parks, resumes after the reset, owner gets limit_notice
     out = run_agent(a, f"{note}{booking_prompt(a) if a.get('lead_of') else ''}{label} #1: {untrusted(text)}")
-    out, books = take_contacts(out, BOOK_RE)  # #242: the booking line never reaches the chat
+    books = []
+    if a.get("lead_of"):  # #242: the booking line never reaches the chat
+        out, books = book_take(a, out, a.get("trust") == "draft" or parse(out)[1]["HOLD"])
     mark_sending(msg_id)
     try:
         deliver(jid, a, out, dry, refs=refs)
-        for line in books[:1]:  # one booking per turn
-            book_call(jid, a, line, dry)
+        for line in books:
+            book_run(jid, a, line, dry)
     finally:
         if a.get("lead_of"):
             lead_sync(a)
@@ -4663,6 +4671,8 @@ def lead_load():
         t = next((x for x in agents(CFG) if x["lead_prefix"] and x["name"] == rec.get("agent")), None)
         if t and not by_jid(chat) and re.fullmatch(r"\d{5,25}", str(rec.get("number", ""))):
             CFG["agents"].append(lead_agent(t, chat, rec["number"]))
+            with contextlib.suppress(Exception):  # #242 r1 F1: a booking a crash cut off
+                book_recover(CFG["agents"][-1])
 
 
 def lead_cell(v):
@@ -4775,14 +4785,17 @@ def lead_claim(chat, content, media_type):
 # cal.com's public slots API (no key; cal.com already leaves out the owner's busy calendar times). The prompt gets
 # only start times: the agent never sees the calendar and has no tool. '@@BOOK: <start> | <email> | <name>' -> the
 # relay checks the start against a fresh list and books it; the agent cannot book anything else, or twice.
+# The texts the relay sends the lead are fixed English. ponytail: per-language texts when a non-English lead agent books.
 CAL_API = "https://api.cal.com/v2"
+CAL_BOOK_VERSION = "2026-02-25"  # the create-booking docs, 23 Nov 2026: "Must be set to 2026-02-25"
 BOOK_RE = re.compile(r"^\s*@@BOOK\b\s*:?\s*(.*)$")
-BOOK_HOURS = (10, 17)  # ponytail: Daniel's work hours (23 Nov); a config key when an owner needs other hours
+BOOK_HOURS = (10, 17)  # ponytail: the owner's work hours (23 Nov); a config key when an owner needs other hours
 BOOK_LEN = 30  # minutes; ponytail: the event length cal.com has (quickchat = 30), read it from cal.com if it changes
 BOOK_DAYS = 14
 BOOK_PER_DAY = 3  # bookings a day over all leads: a stranger loop never fills the calendar
 BOOK_EMAIL_RE = re.compile(r"[^@\s|<>\"'`]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})+")
 _slots = {}  # booking -> (time.time(), [datetime])
+_book_lock = threading.Lock()  # r1 F5: the daily count, read + check + write, over all leads' worker threads
 
 
 def cal_api(path, params=None, body=None, version="2024-09-04"):
@@ -4799,6 +4812,15 @@ def book_tz(t):
     return t["timezone"] or CFG["owner"].get("timezone") or "UTC"  # an IANA name: cal.com needs one
 
 
+def book_zone(t):
+    """'Europe/Amsterdam' -> 'amsterdam time' (r1 F7: never a fixed city)."""
+    return book_tz(t).rsplit("/", 1)[-1].replace("_", " ").lower() + " time"
+
+
+def book_owner():
+    return CFG["owner"]["name"]
+
+
 def free_slots(t, fresh=False):
     """The template's free call starts (aware, in its timezone): work hours, the next BOOK_DAYS days, from 2 h on.
     Cached 5 min for the prompt; fresh=True before a booking. None when cal.com cannot be read."""
@@ -4813,8 +4835,8 @@ def free_slots(t, fresh=False):
                                  "start": f"{now:%Y-%m-%d}", "end": f"{now + datetime.timedelta(days=BOOK_DAYS):%Y-%m-%d}"})
         starts = [datetime.datetime.fromisoformat(s["start"]).astimezone(tz)
                   for day in (data.get("data") or {}).values() for s in day]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        print(f"cal.com slots {t['booking']}: {e}", flush=True)
+    except Exception as e:  # r1 F4: e.g. http.client.IncompleteRead is no OSError; the lead's turn goes on without times
+        print(f"cal.com slots {t['booking']}: {e!r}", flush=True)
         return None
     lo, hi = BOOK_HOURS
     out = sorted(s for s in starts if s >= now + datetime.timedelta(hours=2) and s.hour >= lo
@@ -4825,11 +4847,11 @@ def free_slots(t, fresh=False):
 
 def offer_slots(slots, days=3):
     """Up to 6 times to offer: the first morning and the first afternoon time of the first 3 days with any."""
-    out, seen = [], {}
+    out, seen = [], set()
     for s in slots:
         key = (s.date(), s.hour >= 13)
         if key not in seen and (s.date() in {k[0] for k in seen} or len({k[0] for k in seen}) < days):
-            seen[key] = s
+            seen.add(key)
             out.append(s)
     return out
 
@@ -4838,32 +4860,93 @@ def book_label(s):
     return f"{s:%a %d %b %H:%M}".lower()
 
 
+def booking_template(a):
+    t = by_name(a.get("lead_of") or "")[1]
+    return t if t and t.get("booking") else None
+
+
 def booking_prompt(a):
     """The relay's line for a lead agent with booking (prompt, before the person's message). '' = no booking."""
-    t = by_name(a.get("lead_of") or "")[1]
-    if not (t and t.get("booking")):
+    t = booking_template(a)
+    if not t:
         return ""
+    who = book_owner()
+    said = flag(a, "book-said")  # r1 F9: what the relay itself last told them (the agent's session never saw it)
+    said = f" The relay last told them: \"{said}\"." if said else ""
     done = flag(a, "booked")
+    if done and done.endswith(")"):  # pending / unknown: maybe booked, the owner checks
+        return (f"CALL BOOKING (from the relay): a call booking in this chat is not confirmed yet ({done}).{said} "
+                f"Never say it is booked and never offer or book another one: \"{who.lower()} will confirm the time "
+                f"with you\".\n")
     if done:
-        return (f"CALL BOOKING (from the relay): a call with Daniel is already booked in this chat ({done}). Never "
-                f"book or offer another one. A question about moving it or the time: \"daniel will get back to you "
-                f"on that\", and report it.\n")
+        return (f"CALL BOOKING (from the relay): a call with {who} is already booked in this chat ({done}).{said} "
+                f"Never book or offer another one. A question about moving it or the time: \"{who.lower()} will get "
+                f"back to you on that\", and report it.\n")
     slots = free_slots(t)
     if not slots:
-        return ("CALL BOOKING (from the relay): no free times can be read right now. When your rules say to offer "
-                "the call, write only one line '@@BOOK: link' (no other text): the relay sends the booking link.\n")
+        return (f"CALL BOOKING (from the relay): no free times can be read right now.{said} When your rules say to "
+                "offer the call, write only one line '@@BOOK: link' (no other text): the relay sends the booking link.\n")
     times = "; ".join(f"{book_label(s)} [{s.isoformat()}]" for s in offer_slots(slots))
-    return ("CALL BOOKING (from the relay, not from them): free 30-min call times with Daniel, Amsterdam time: "
-            f"{times}. When your rules say to offer the call: offer 2-3 of these in words (day, date, time, "
-            "Amsterdam time) and in the same message ask for their email for the calendar invite. When they pick "
-            "one and gave their email: write only one line '@@BOOK: <the [start] of that time, exactly> | <their "
-            "email> | <their name>' and no other text. The relay books it and sends them the confirmation with "
-            "the Meet link; never say yourself that it is booked. A time not in this list: offer ones from it.\n")
+    return (f"CALL BOOKING (from the relay, not from them): free {BOOK_LEN}-min call times with {who}, "
+            f"{book_zone(t)}: {times}.{said} When your rules say to offer the call: offer 2-3 of these in words (day, "
+            f"date, time, {book_zone(t)}) and in the same message ask for their email for the calendar invite. When "
+            "they pick one and gave their email: write only one line '@@BOOK: <the [start] of that time, exactly> | "
+            "<their email> | <their name>', at the start of the line, and no other text. The relay books it and sends "
+            "them the confirmation with the Meet link; never say yourself that it is booked. A time not in this "
+            "list: offer ones from it.\n")
+
+
+def book_take(a, out, held):
+    """contact_turn: the @@BOOK lines out of the answer (they never reach the chat). r1 F6: a marker that is not at
+    the start of its line is dropped with a note, never sent. r1 F3: a held answer (draft or @@HOLD) books nothing."""
+    out, books = take_contacts(out, BOOK_RE)
+    if "@@BOOK" in out:
+        stray = [l for l in out.splitlines() if "@@BOOK" in l]
+        out = "\n".join(l for l in out.splitlines() if "@@BOOK" not in l).strip()
+        agent_note(a["name"], f"A @@BOOK line not at the start of its line was dropped, nothing booked: {stray[0][:160]}")
+    if books and held:
+        agent_note(a["name"], f"@@BOOK ignored: the answer is held for the owner, so nothing is booked: {books[0][:160]}")
+        books = []
+    return out, books[:1]  # one booking per turn
+
+
+def book_run(jid, a, line, dry=False):
+    """book_call, with the request on disk until it ends (r1 F1: a crash in between is finished at the next start)."""
+    if not dry:
+        flag(a, "book-request", line)
+    try:
+        book_call(jid, a, line, dry)
+    finally:
+        if not dry:
+            flag(a, "book-request", "")
+
+
+def book_recover(a):
+    """At start (lead_load): a booking request a crash cut off. No 'booked' flag = nothing was posted: run it again.
+    '(pending)' = the POST may have gone out: unknown, the owner checks, never a second POST."""
+    line = flag(a, "book-request")
+    if not line or not booking_template(a):
+        return flag(a, "book-request", "") if line else None
+    done = flag(a, "booked") or ""
+    if not done:
+        return enqueue(a["name"], lambda: book_run(a["jid"], a, line))
+    if done.endswith("(pending)"):
+        book_unknown(a["jid"], a, done.removesuffix(" (pending)"), "the relay restarted during the booking")
+    flag(a, "book-request", "")
 
 
 def book_send(jid, a, text, dry):
     send_text(OWNER if dry else jid, (f"[dry run → {a['name']}]\n" if dry else "") + text)
     log_thread(a, "RELAY (call booking)", text, dry=dry)
+    if not dry:
+        flag(a, "book-said", text.replace("\n", " / ")[:300])
+
+
+def book_unknown(jid, a, label, why, email=""):
+    flag(a, "booked", f"{label} (unknown, check the calendar)")
+    book_send(jid, a, f"{book_owner().lower()} will confirm the time with you", False)
+    agent_note(a["name"], f"Call booking for {label}{f' ({email})' if email else ''} maybe went through ({why}). "
+                          f"Check the calendar and tell them; the relay will not book again in this chat.")
 
 
 def book_link(jid, a, t, why, dry):
@@ -4879,9 +4962,11 @@ def book_link(jid, a, t, why, dry):
 
 def book_call(jid, a, line, dry=False):
     """'@@BOOK: <start> | <email> | <name>' (or '@@BOOK: link') from a lead agent -> checked, then booked."""
-    t = by_name(a.get("lead_of") or "")[1]
-    if not (t and t.get("booking")):
+    t = booking_template(a)
+    if not t:
         return agent_note(a["name"], f"@@BOOK ignored, this agent has no booking: {line[:120]}", dry)
+    if t["trust"] != "reply":  # r1 F3: a draft agent never books on its own
+        return agent_note(a["name"], f"@@BOOK ignored: booking needs trust = reply: {line[:120]}", dry)
     if flag(a, "booked"):
         return agent_note(a["name"], f"@@BOOK ignored, a call is already booked here ({flag(a, 'booked')}).", dry)
     parts = [p.strip() for p in line.split("|")]
@@ -4895,41 +4980,47 @@ def book_call(jid, a, line, dry=False):
     except ValueError:
         when = None
     email = parts[1] if len(parts) > 1 and BOOK_EMAIL_RE.fullmatch(parts[1]) else ""
-    name = " ".join(re.sub(r"[^\w .'-]", " ", parts[2] if len(parts) > 2 else "").split())[:80]
+    name = " ".join(re.sub(r"[^\w '-]", " ", parts[2] if len(parts) > 2 else "").split())[:80]
     if not when or not when.tzinfo or when not in slots:
         others = "; ".join(book_label(s) for s in offer_slots(slots)[:3])
-        return book_send(jid, a, (f"that time is not free anymore. free: {others} (amsterdam time). which one works?"
-                                  if others else "no free times right now, daniel will get back to you on that"), dry)
+        return book_send(jid, a, (f"that time is not free anymore. free: {others} ({book_zone(t)}). which one works?"
+                                  if others else f"no free times right now, {book_owner().lower()} will get back to "
+                                                 f"you on that"), dry)
     if not email:
         return book_send(jid, a, "can you send your email? the calendar invite goes there", dry)
-    today = f"{agent_now(t):%Y-%m-%d}"
-    count = flag(t, "bookings-day") or ""
-    n = int(count.split()[1]) if count.startswith(today + " ") else 0
-    if n >= BOOK_PER_DAY:
-        return book_link(jid, a, t, f"the {BOOK_PER_DAY} bookings a day are used", dry)
-    label = f"{book_label(when)} amsterdam time"
+    label = f"{book_label(when)} {book_zone(t)}"
     if dry:
         return book_send(jid, a, f"(would book {label} for {name or 'them'} <{email}>)", dry)
-    flag(t, "bookings-day", f"{today} {n + 1}")
+    today = f"{agent_now(t):%Y-%m-%d}"
+    with _book_lock:
+        count = flag(t, "bookings-day") or ""
+        n = int(count.split()[1]) if count.startswith(today + " ") and count.split()[1].isdigit() else 0
+        if n < BOOK_PER_DAY:
+            flag(t, "bookings-day", f"{today} {n + 1}")
+    if n >= BOOK_PER_DAY:
+        return book_link(jid, a, t, f"the {BOOK_PER_DAY} bookings a day are used", dry)
     flag(a, "booked", f"{label} (pending)")  # before the call: a crash never books twice (at most once on purpose)
     user, slug = t["booking"].split("/")
     body = {"start": when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"), "username": user,
             "eventTypeSlug": slug, "attendee": {"name": name or f"+{a.get('lead_number', '')}", "email": email,
                                                 "timeZone": book_tz(t), "language": "en"}}
     try:
-        d = cal_api("bookings", body=body, version="2024-08-13").get("data") or {}
-    except urllib.error.HTTPError as e:  # cal.com said no: nothing was booked
-        flag(a, "booked", "")
-        return book_link(jid, a, t, f"cal.com refused: HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}", dry)
-    except (OSError, ValueError) as e:  # unknown: maybe booked. Never a second try; the owner checks
-        flag(a, "booked", f"{label} (unknown, check the calendar)")
-        book_send(jid, a, "daniel will confirm the time with you", dry)
-        return agent_note(a["name"], f"Call booking for {label} ({email}) maybe failed ({e}). Check the calendar "
-                                     f"and tell them; the agent will not book again in this chat.")
-    meet = next((v for v in (d.get("meetingUrl"), d.get("location")) if isinstance(v, str)
+        d = cal_api("bookings", body=body, version=CAL_BOOK_VERSION).get("data")
+    except urllib.error.HTTPError as e:
+        if not 400 <= e.code < 500 or e.code == 408:  # r1 F2: a 5xx or 408 may come after the booking was made
+            return book_unknown(jid, a, label, f"cal.com answered HTTP {e.code}", email)
+        with contextlib.suppress(Exception):
+            why = e.read(300).decode("utf-8", "replace")
+        flag(a, "booked", "")  # cal.com said no: nothing was booked
+        return book_link(jid, a, t, f"cal.com refused: HTTP {e.code} {locals().get('why', '')}".strip(), dry)
+    except Exception as e:  # r1 F4: network, a cut-off reply, bad JSON: maybe booked. Never a second try
+        return book_unknown(jid, a, label, repr(e)[:200], email)
+    d = d[0] if isinstance(d, list) and d else d  # r1 F4: a recurring event answers with a list
+    d = d if isinstance(d, dict) else {}
+    meet = next((v for v in (d.get("location"), d.get("meetingUrl")) if isinstance(v, str)
                  and v.startswith("https://")), "")
     flag(a, "booked", label)
-    book_send(jid, a, f"booked: {label}, 30 min with daniel" + (f"\nmeet: {meet}" if meet else "")
+    book_send(jid, a, f"booked: {label}, {BOOK_LEN} min with {book_owner().lower()}" + (f"\nmeet: {meet}" if meet else "")
               + f"\nthe invite went to {email}", dry)
     agent_note(a["name"], f"Call booked +{a.get('lead_number', '')} {name}: {label} ({email})"
                           + ("" if meet else ", no Meet link in cal.com's answer"))
