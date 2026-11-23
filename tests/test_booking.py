@@ -238,5 +238,72 @@ class Booking(unittest.TestCase):
         self.assertIsNone(relay.flag(self.lead, "book-request"))
 
 
+    def test_r2_request_on_disk_before_the_agent_text_goes_out(self):
+        on_disk = []
+        with Patch(CFG=self.cfg, OWNER="own@s", cal_api=self.cal, log_thread=lambda *x, **k: None,
+                   run_agent=lambda a, p: f"sure, booking it\n@@BOOK: {at(2, 10).isoformat()} | a@b.co | A",
+                   deliver=lambda j, a, out, dry, **k: on_disk.append((out, relay.flag(a, "book-request"))),
+                   mark_sending=lambda *x: None, book_call=lambda *x, **k: None, lead_sync=lambda a: None,
+                   resume_note=lambda m: "", media_text=lambda a, c, m, t, mt: t):
+            relay.contact_turn(LEAD_JID, self.lead, "m1", "tue 10", None)
+        self.assertEqual(on_disk, [("sure, booking it", f"{at(2, 10).isoformat()} | a@b.co | A")])
+
+    def test_r2_held_by_hold_marker_books_nothing(self):
+        booked = []
+        with Patch(CFG=self.cfg, OWNER="own@s", cal_api=self.cal, log_thread=lambda *x, **k: None,
+                   run_agent=lambda a, p: f"@@HOLD\n@@BOOK: {at(2, 10).isoformat()} | a@b.co | A",
+                   deliver=lambda *x, **k: None, mark_sending=lambda *x: None, lead_sync=lambda a: None,
+                   book_call=lambda *x, **k: booked.append(x), resume_note=lambda m: "",
+                   agent_note=lambda n, t, dry=False: self.notes.append(t), media_text=lambda a, c, m, t, mt: t):
+            relay.contact_turn(LEAD_JID, self.lead, "m1", "tue 10", None)
+        self.assertEqual(booked, [])
+        self.assertIn("held for the owner", self.notes[-1])
+
+    def test_r2_recovery_waits_for_a_working_bridge_and_reports_a_lost_confirmation(self):
+        relay.flag(self.lead, "book-request", "x | a@b.co")
+        relay.flag(self.lead, "booked", "tue 24 nov 10:00 amsterdam time (pending)")
+        def down(*x, **k):
+            raise OSError("bridge down")
+        with Patch(CFG=self.cfg, OWNER="own@s", send_text=down, agent_note=lambda n, t, dry=False: None):
+            relay.book_recover_all()  # never raises
+        self.assertTrue(relay.flag(self.lead, "booked").endswith("(pending)"))  # nobody told yet: still pending
+        self.assertEqual(relay.flag(self.lead, "book-request"), "x | a@b.co")
+        with Patch(CFG=self.cfg, OWNER="own@s", send_text=lambda c, t, **k: self.sent.append((c, t)),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            relay.book_recover_all()
+            self.assertIn("will confirm", self.to_lead()[-1])
+            relay.flag(self.lead, "book-request", "x | a@b.co")  # booked for real, crash at the confirmation
+            relay.flag(self.lead, "booked", "tue 24 nov 10:00 amsterdam time")
+            relay.book_recover_all()
+        self.assertIn("confirmation to them may not have gone out", self.notes[-1])
+        self.assertIsNone(relay.flag(self.lead, "book-request"))
+
+    def test_r2_gates_refuse_booking_on_a_draft_lead(self):
+        f, _, _ = relay.parse_contact(f"newlead | lead | lead_prefix={relay.lead_words(self.hob['lead_prefix'])} | "
+                                      "trust=draft | booking=dan-x/quickchat")
+        self.assertIn("booking needs trust=reply", " ".join(relay.check_contact(f, self.cfg)))
+        with open(self.cfg["config_path"]) as h:
+            text = h.read()
+        self.assertIn("booking needs trust=reply",
+                      " ".join(relay.config_now("hob", {"trust": "draft"}, self.cfg, text)[0]))
+
+    def test_r2_reply_shapes_version_zone_and_said(self):
+        self.assertEqual(relay.CAL_BOOK_VERSION, "2026-02-25")
+        with Patch(CFG=self.cfg):
+            self.assertEqual(relay.book_zone(self.hob), "amsterdam time")
+        orig = self.cal
+        def cal(path, params=None, body=None, version=""):
+            if path == "slots":
+                return orig(path, params)
+            return {"data": [{"location": "https://meet.google.com/new-link", "meetingUrl": "https://old"}]}
+        self.cal = cal
+        self.run_book(f"{at(2, 10).isoformat()} | anna@example.com | Anna")
+        self.assertIn("meet: https://meet.google.com/new-link", self.to_lead()[-1])
+        said = relay.flag(self.lead, "book-said")
+        self.assertNotIn("anna@example.com", said)
+        self.assertIn("their email", said)
+        self.assertIn("the invite went to their email", self.prompt())
+
+
 if __name__ == "__main__":
     unittest.main()

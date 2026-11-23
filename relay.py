@@ -3917,6 +3917,8 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
     books = []
     if a.get("lead_of"):  # #242: the booking line never reaches the chat
         out, books = book_take(a, out, a.get("trust") == "draft" or parse(out)[1]["HOLD"])
+        if books and not dry:  # r2 R1: on disk before the agent's own text goes out
+            flag(a, "book-request", books[0])
     mark_sending(msg_id)
     try:
         deliver(jid, a, out, dry, refs=refs)
@@ -4671,8 +4673,6 @@ def lead_load():
         t = next((x for x in agents(CFG) if x["lead_prefix"] and x["name"] == rec.get("agent")), None)
         if t and not by_jid(chat) and re.fullmatch(r"\d{5,25}", str(rec.get("number", ""))):
             CFG["agents"].append(lead_agent(t, chat, rec["number"]))
-            with contextlib.suppress(Exception):  # #242 r1 F1: a booking a crash cut off
-                book_recover(CFG["agents"][-1])
 
 
 def lead_cell(v):
@@ -4789,6 +4789,7 @@ def lead_claim(chat, content, media_type):
 CAL_API = "https://api.cal.com/v2"
 CAL_BOOK_VERSION = "2026-02-25"  # the create-booking docs, 23 Nov 2026: "Must be set to 2026-02-25"
 BOOK_RE = re.compile(r"^\s*@@BOOK\b\s*:?\s*(.*)$")
+BOOK_STRAY_RE = re.compile(r"[@＠]\W{0,3}[@＠]\W{0,3}[BＢ][OＯ][OＯ][KＫ]", re.I)  # r2 R7: '@@ BOOK', full-width
 BOOK_HOURS = (10, 17)  # ponytail: the owner's work hours (23 Nov); a config key when an owner needs other hours
 BOOK_LEN = 30  # minutes; ponytail: the event length cal.com has (quickchat = 30), read it from cal.com if it changes
 BOOK_DAYS = 14
@@ -4900,9 +4901,9 @@ def book_take(a, out, held):
     """contact_turn: the @@BOOK lines out of the answer (they never reach the chat). r1 F6: a marker that is not at
     the start of its line is dropped with a note, never sent. r1 F3: a held answer (draft or @@HOLD) books nothing."""
     out, books = take_contacts(out, BOOK_RE)
-    if "@@BOOK" in out:
-        stray = [l for l in out.splitlines() if "@@BOOK" in l]
-        out = "\n".join(l for l in out.splitlines() if "@@BOOK" not in l).strip()
+    if BOOK_STRAY_RE.search(out):
+        stray = [l for l in out.splitlines() if BOOK_STRAY_RE.search(l)]
+        out = "\n".join(l for l in out.splitlines() if not BOOK_STRAY_RE.search(l)).strip()
         agent_note(a["name"], f"A @@BOOK line not at the start of its line was dropped, nothing booked: {stray[0][:160]}")
     if books and held:
         agent_note(a["name"], f"@@BOOK ignored: the answer is held for the owner, so nothing is booked: {books[0][:160]}")
@@ -4911,42 +4912,57 @@ def book_take(a, out, held):
 
 
 def book_run(jid, a, line, dry=False):
-    """book_call, with the request on disk until it ends (r1 F1: a crash in between is finished at the next start)."""
+    """book_call, with the request on disk until it ended normally (r1 F1, r2 R2: a crash or an error in between,
+    also a failed send, leaves it for book_recover at the next start)."""
     if not dry:
         flag(a, "book-request", line)
-    try:
-        book_call(jid, a, line, dry)
-    finally:
-        if not dry:
-            flag(a, "book-request", "")
+    book_call(jid, a, line, dry)
+    if not dry:
+        flag(a, "book-request", "")
 
 
 def book_recover(a):
-    """At start (lead_load): a booking request a crash cut off. No 'booked' flag = nothing was posted: run it again.
-    '(pending)' = the POST may have gone out: unknown, the owner checks, never a second POST."""
+    """At start (main_loop, after resume_jobs): a booking request that did not end normally.
+    No 'booked' = nothing was posted: run it again. '(pending)' or '(unknown…)' = the POST may have gone out:
+    unknown, the owner checks, never a second POST. A plain label = booked, but the lead's confirmation or the
+    owner's note may be lost. The request is cleared only after the lines went out (a send that fails raises, and
+    the request waits for the next start). At least once on purpose: a line can come twice, never zero times."""
     line = flag(a, "book-request")
     if not line or not booking_template(a):
         return flag(a, "book-request", "") if line else None
     done = flag(a, "booked") or ""
     if not done:
         return enqueue(a["name"], lambda: book_run(a["jid"], a, line))
-    if done.endswith("(pending)"):
-        book_unknown(a["jid"], a, done.removesuffix(" (pending)"), "the relay restarted during the booking")
+    if done.endswith(")"):
+        book_unknown(a["jid"], a, done.rsplit(" (", 1)[0], "the relay restarted during the booking")
+    else:
+        agent_note(a["name"], f"Call booked +{a.get('lead_number', '')}: {done}. The relay restarted right after, "
+                              f"so the confirmation to them may not have gone out (cal.com emails them the invite).")
     flag(a, "book-request", "")
+
+
+def book_recover_all():
+    for a in [x for x in agents(CFG) if x.get("lead_of")]:
+        try:
+            book_recover(a)
+        except Exception as e:  # e.g. the bridge is down: the request stays on disk for the next start (r2 R2)
+            print(f"book recover {a['name']}: {e}", flush=True)
 
 
 def book_send(jid, a, text, dry):
     send_text(OWNER if dry else jid, (f"[dry run → {a['name']}]\n" if dry else "") + text)
     log_thread(a, "RELAY (call booking)", text, dry=dry)
     if not dry:
-        flag(a, "book-said", text.replace("\n", " / ")[:300])
+        flag(a, "book-said", BOOK_EMAIL_RE.sub("their email", text).replace("\n", " / ")[:300])  # r2 R6: no lead input
 
 
 def book_unknown(jid, a, label, why, email=""):
-    flag(a, "booked", f"{label} (unknown, check the calendar)")
-    book_send(jid, a, f"{book_owner().lower()} will confirm the time with you", False)
+    """Maybe booked: tell both sides, then mark it (r2 R2: a failed send raises before the flag; 'booked' stays
+    '(pending)' and book_recover tells them at the next start)."""
     agent_note(a["name"], f"Call booking for {label}{f' ({email})' if email else ''} maybe went through ({why}). "
                           f"Check the calendar and tell them; the relay will not book again in this chat.")
+    book_send(jid, a, f"{book_owner().lower()} will confirm the time with you", False)
+    flag(a, "booked", f"{label} (unknown, check the calendar)")
 
 
 def book_link(jid, a, t, why, dry):
@@ -6022,6 +6038,7 @@ def main_loop():
         resume_jobs()
     except Exception as e:
         print(f"resume failed: {e}", flush=True)
+    book_recover_all()  # #242 r2 R4: after resume_jobs, with the bridge mode known
     while True:
         try:  # before the rows: also after a hang that ended without a restart
             watchdog_back()
