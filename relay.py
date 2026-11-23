@@ -47,6 +47,10 @@ def lead_also_ok(p):
     return lead_prefix_ok(p) and len(lead_compact(p)) >= 10  # 3+ words like the prefix (#242 r2 F3)
 
 
+BOOKING_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,59}/[a-z0-9][a-z0-9-]{0,59}")  # #242: '<cal.com user>/<event slug>'
+BOOKING_ERR = "booking must be '<cal.com username>/<event slug>' (lowercase letters, digits, -)"
+
+
 def lead_compact(text):
     """'Hi, House of Builders!' -> 'hihouseofbuilders': letters and digits only, so a phrase still matches when
     a language glues a letter to it (Hebrew 'בhouse of builders'), in a domain ('houseofbuilders.nl') or a tag."""
@@ -115,7 +119,7 @@ AGENT_DEFAULTS = {"name": "", "jid": "", "live": False, "trust": "draft", "trigg
                   "group_label": "", "ask_contact": False, "use_owner_voice": None, "quiet_hours": True, "gifs": False, "images": False, "videos": False, "files": False, "mentions": False,
                   "self_per_day": 0, "auto_reply": "", "turns_per_day": None, "trial_hours": 0,
                   "turns_message": "", "trial_message": "", "status_marks": True,
-                  "lead_prefix": "", "lead_also": "", "leads_per_day": 20, "leads_csv": "", "rules": ""}
+                  "lead_prefix": "", "lead_also": "", "leads_per_day": 20, "leads_csv": "", "rules": "", "booking": ""}
 
 
 # ---------- config ----------
@@ -276,6 +280,8 @@ def validate(cfg):
         names.add(n)
         if a["lead_also"] and not a["lead_prefix"]:
             err.append(f"agent {n}: lead_also works only on a lead agent (with lead_prefix).")
+        if a["booking"] and not a["lead_prefix"]:
+            err.append(f"agent {n}: booking works only on a lead agent (with lead_prefix).")
         if a["lead_prefix"]:  # #242: a lead agent answers NEW numbers, so it has no chat of its own
             if a["jid"]:
                 err.append(f'agent {n}: a lead agent (lead_prefix) has jid = "": it answers new numbers, not one chat.')
@@ -283,6 +289,8 @@ def validate(cfg):
                 err.append(f"agent {n}: {LEAD_PREFIX_ERR}")
             if a["lead_also"] and not lead_also_ok(a["lead_also"]):
                 err.append(f"agent {n}: {LEAD_ALSO_ERR}")
+            if a["booking"] and not BOOKING_RE.fullmatch(str(a["booking"])):
+                err.append(f"agent {n}: {BOOKING_ERR}")
             if a["trigger"] != "all" or a["inbox"] or a["checkins"] or a["self_per_day"]:
                 err.append(f"agent {n}: a lead agent needs trigger = \"all\" and no inbox, checkins or self_per_day.")
             v = a["leads_per_day"]
@@ -561,7 +569,7 @@ def agent_args(cfg, a, sid, new):
 
 LIMIT_FLAGS = ("turns", "turns-told", "trial-start", "trial-told", "trial-warned", "trial-ended")
 # Every flag() file. tests/test_audit168.py checks that each flag(a, "<key>") in this file is listed here.
-STATE_FLAGS = LIMIT_FLAGS + ("leads-told", "last-in", "next-checkin", "paused", "pending", "ping", "ping-at", "pinged",
+STATE_FLAGS = LIMIT_FLAGS + ("booked", "bookings-day", "call-link", "leads-told", "last-in", "next-checkin", "paused", "pending", "ping", "ping-at", "pinged",
                              "reminders", "self-sent", "session-id")
 # Files a Claude session loads as instructions or settings (the owner's sessions read the dossier too).
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md")
@@ -2831,7 +2839,7 @@ CONTACT_INT = {"max_context_tokens": (10_000, 200_000), "self_per_day": (0, 50),
 CONTACT_BASE = {"live": True, "trust": "reply", "trigger": "all", "use_owner_voice": True, "status_marks": False,
                 "inbox": True, "max_context_tokens": 100_000}
 CONTACT_KEYS = ("name", "jid", "live", "trust", "trigger", "use_owner_voice", "status_marks", "timezone",
-                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "lead_prefix", "lead_also") + tuple(CONTACT_INT)
+                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "lead_prefix", "lead_also", "booking") + tuple(CONTACT_INT)
 CONTACT_LEAD = "lead"  # '@@CONTACT: <name> | lead | lead_prefix=<text> | ...' = a lead agent (#242), no phone
 
 
@@ -2864,7 +2872,7 @@ def parse_keys(parts):
             f[k] = v.lower() == "true"
         elif k in CONTACT_INT and re.fullmatch(r"\d{1,6}", v):
             f[k] = int(v)
-        elif k in ("trust", "trigger", "timezone", "lead_prefix", "lead_also") and eq:
+        elif k in ("trust", "trigger", "timezone", "lead_prefix", "lead_also", "booking") and eq:
             f[k] = v
         elif p:
             err.append(f"'{p}' is not allowed (keys: {', '.join(CONTACT_KEYS[2:])}, note)")
@@ -2885,8 +2893,8 @@ def check_contact(f, cfg):
             err.append(f"a lead agent needs '{CONTACT_LEAD}' instead of the phone, and lead_prefix=<text>")
         if f.get("trigger", "all") != "all" or f.get("inbox") or f.get("self_per_day"):
             err.append("a lead agent needs trigger=all and no inbox or self_per_day")
-    elif f.get("lead_also"):
-        err.append("lead_also works only on a lead agent ('lead' instead of the phone, and lead_prefix)")
+    elif f.get("lead_also") or f.get("booking"):
+        err.append("lead_also and booking work only on a lead agent ('lead' instead of the phone, and lead_prefix)")
     elif not CONTACT_JID_RE.match(jid):
         err.append(f"'{jid}' is not a phone number with country code (e.g. 972501234567)")
     elif jid == cfg["owner"]["jid"] or any(a["jid"] == jid and not a.get("lead_of") for a in agents(cfg)):
@@ -2916,6 +2924,8 @@ def check_values(f):
         err.append(LEAD_PREFIX_ERR)
     if f.get("lead_also") and not lead_also_ok(f["lead_also"]):
         err.append(LEAD_ALSO_ERR)
+    if f.get("booking") and not BOOKING_RE.fullmatch(str(f["booking"])):
+        err.append(BOOKING_ERR)
     if "timezone" in f:
         try:
             if not CONTACT_TZ_RE.match(str(f["timezone"])):
@@ -3187,6 +3197,8 @@ def config_now(name, changes, cfg, text):
         return err + [f"there is no agent '{name}'"], None, {}
     if changes.get("lead_also") and not changes.get("lead_prefix", a["lead_prefix"]):
         err.append("lead_also works only on a lead agent (with lead_prefix)")
+    if changes.get("booking") and not changes.get("lead_prefix", a["lead_prefix"]):
+        err.append("booking works only on a lead agent (with lead_prefix)")
     raw = next((x for x in tomllib.loads(text).get("agent", []) if x.get("name") == name), {})
     return err, a, {k: raw.get(k) for k in changes}
 
@@ -3895,10 +3907,13 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
     if media_type == "reaction":
         note += CFG["prompts"]["reaction"] + "\n"
     # a contact never sees the limit line (#204): the job parks, resumes after the reset, owner gets limit_notice
-    out = run_agent(a, f"{note}{label} #1: {untrusted(text)}")
+    out = run_agent(a, f"{note}{booking_prompt(a) if a.get('lead_of') else ''}{label} #1: {untrusted(text)}")
+    out, books = take_contacts(out, BOOK_RE)  # #242: the booking line never reaches the chat
     mark_sending(msg_id)
     try:
         deliver(jid, a, out, dry, refs=refs)
+        for line in books[:1]:  # one booking per turn
+            book_call(jid, a, line, dry)
     finally:
         if a.get("lead_of"):
             lead_sync(a)
@@ -4753,6 +4768,171 @@ def lead_claim(chat, content, media_type):
         agent_note(t["name"], f"Leads CSV not updated for {a['name']}: {e}")
     agent_note(t["name"], f"New lead +{number}{f' ({name})' if name else ''}: {content[:160]}")
     return a
+
+
+# #242 (Daniel 23 Nov 2026 11:46, "avoid clicks and friction"): a lead agent with booking = "<cal.com user>/<event
+# slug>" offers free call times in the chat and the relay books the one the lead picks. The free times come from
+# cal.com's public slots API (no key; cal.com already leaves out the owner's busy calendar times). The prompt gets
+# only start times: the agent never sees the calendar and has no tool. '@@BOOK: <start> | <email> | <name>' -> the
+# relay checks the start against a fresh list and books it; the agent cannot book anything else, or twice.
+CAL_API = "https://api.cal.com/v2"
+BOOK_RE = re.compile(r"^\s*@@BOOK\b\s*:?\s*(.*)$")
+BOOK_HOURS = (10, 17)  # ponytail: Daniel's work hours (23 Nov); a config key when an owner needs other hours
+BOOK_LEN = 30  # minutes; ponytail: the event length cal.com has (quickchat = 30), read it from cal.com if it changes
+BOOK_DAYS = 14
+BOOK_PER_DAY = 3  # bookings a day over all leads: a stranger loop never fills the calendar
+BOOK_EMAIL_RE = re.compile(r"[^@\s|<>\"'`]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})+")
+_slots = {}  # booking -> (time.time(), [datetime])
+
+
+def cal_api(path, params=None, body=None, version="2024-09-04"):
+    """One cal.com v2 call (public endpoints, no key). Raises on HTTP or network errors."""
+    url = f"{CAL_API}/{path}" + (f"?{urllib.parse.urlencode(params)}" if params else "")
+    req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None,
+                                 {"cal-api-version": version, "Content-Type": "application/json",
+                                  "User-Agent": "claude-whatsapp-relay"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read(500_000) or b"{}")
+
+
+def book_tz(t):
+    return t["timezone"] or CFG["owner"].get("timezone") or "UTC"  # an IANA name: cal.com needs one
+
+
+def free_slots(t, fresh=False):
+    """The template's free call starts (aware, in its timezone): work hours, the next BOOK_DAYS days, from 2 h on.
+    Cached 5 min for the prompt; fresh=True before a booking. None when cal.com cannot be read."""
+    hit = _slots.get(t["booking"])
+    if hit and not fresh and time.time() - hit[0] < 300:
+        return hit[1]
+    user, slug = t["booking"].split("/")
+    tz = ZoneInfo(book_tz(t))
+    now = datetime.datetime.now(tz)
+    try:
+        data = cal_api("slots", {"username": user, "eventTypeSlug": slug, "timeZone": str(tz),
+                                 "start": f"{now:%Y-%m-%d}", "end": f"{now + datetime.timedelta(days=BOOK_DAYS):%Y-%m-%d}"})
+        starts = [datetime.datetime.fromisoformat(s["start"]).astimezone(tz)
+                  for day in (data.get("data") or {}).values() for s in day]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"cal.com slots {t['booking']}: {e}", flush=True)
+        return None
+    lo, hi = BOOK_HOURS
+    out = sorted(s for s in starts if s >= now + datetime.timedelta(hours=2) and s.hour >= lo
+                 and s + datetime.timedelta(minutes=BOOK_LEN) <= s.replace(hour=hi, minute=0, second=0, microsecond=0))
+    _slots[t["booking"]] = (time.time(), out)
+    return out
+
+
+def offer_slots(slots, days=3):
+    """Up to 6 times to offer: the first morning and the first afternoon time of the first 3 days with any."""
+    out, seen = [], {}
+    for s in slots:
+        key = (s.date(), s.hour >= 13)
+        if key not in seen and (s.date() in {k[0] for k in seen} or len({k[0] for k in seen}) < days):
+            seen[key] = s
+            out.append(s)
+    return out
+
+
+def book_label(s):
+    return f"{s:%a %d %b %H:%M}".lower()
+
+
+def booking_prompt(a):
+    """The relay's line for a lead agent with booking (prompt, before the person's message). '' = no booking."""
+    t = by_name(a.get("lead_of") or "")[1]
+    if not (t and t.get("booking")):
+        return ""
+    done = flag(a, "booked")
+    if done:
+        return (f"CALL BOOKING (from the relay): a call with Daniel is already booked in this chat ({done}). Never "
+                f"book or offer another one. A question about moving it or the time: \"daniel will get back to you "
+                f"on that\", and report it.\n")
+    slots = free_slots(t)
+    if not slots:
+        return ("CALL BOOKING (from the relay): no free times can be read right now. When your rules say to offer "
+                "the call, write only one line '@@BOOK: link' (no other text): the relay sends the booking link.\n")
+    times = "; ".join(f"{book_label(s)} [{s.isoformat()}]" for s in offer_slots(slots))
+    return ("CALL BOOKING (from the relay, not from them): free 30-min call times with Daniel, Amsterdam time: "
+            f"{times}. When your rules say to offer the call: offer 2-3 of these in words (day, date, time, "
+            "Amsterdam time) and in the same message ask for their email for the calendar invite. When they pick "
+            "one and gave their email: write only one line '@@BOOK: <the [start] of that time, exactly> | <their "
+            "email> | <their name>' and no other text. The relay books it and sends them the confirmation with "
+            "the Meet link; never say yourself that it is booked. A time not in this list: offer ones from it.\n")
+
+
+def book_send(jid, a, text, dry):
+    send_text(OWNER if dry else jid, (f"[dry run → {a['name']}]\n" if dry else "") + text)
+    log_thread(a, "RELAY (call booking)", text, dry=dry)
+
+
+def book_link(jid, a, t, why, dry):
+    """The fallback: the booking link, once per chat."""
+    link = f"https://cal.com/{t['booking']}"
+    if flag(a, "call-link") and not dry:
+        return agent_note(a["name"], f"Call not booked ({why}); the link was sent before, so nothing was sent now.")
+    if not dry:
+        flag(a, "call-link", f"{agent_now(a):{REMIND_FMT}}")
+    book_send(jid, a, f"easiest is to grab a slot here: {link}", dry)
+    agent_note(a["name"], f"Call not booked ({why}); sent the booking link instead.", dry)
+
+
+def book_call(jid, a, line, dry=False):
+    """'@@BOOK: <start> | <email> | <name>' (or '@@BOOK: link') from a lead agent -> checked, then booked."""
+    t = by_name(a.get("lead_of") or "")[1]
+    if not (t and t.get("booking")):
+        return agent_note(a["name"], f"@@BOOK ignored, this agent has no booking: {line[:120]}", dry)
+    if flag(a, "booked"):
+        return agent_note(a["name"], f"@@BOOK ignored, a call is already booked here ({flag(a, 'booked')}).", dry)
+    parts = [p.strip() for p in line.split("|")]
+    if parts[0].lower() == "link":
+        return book_link(jid, a, t, "no free times could be read", dry)
+    slots = free_slots(t, fresh=True)
+    if slots is None:
+        return book_link(jid, a, t, "cal.com could not be read", dry)
+    try:
+        when = datetime.datetime.fromisoformat(parts[0])
+    except ValueError:
+        when = None
+    email = parts[1] if len(parts) > 1 and BOOK_EMAIL_RE.fullmatch(parts[1]) else ""
+    name = " ".join(re.sub(r"[^\w .'-]", " ", parts[2] if len(parts) > 2 else "").split())[:80]
+    if not when or not when.tzinfo or when not in slots:
+        others = "; ".join(book_label(s) for s in offer_slots(slots)[:3])
+        return book_send(jid, a, (f"that time is not free anymore. free: {others} (amsterdam time). which one works?"
+                                  if others else "no free times right now, daniel will get back to you on that"), dry)
+    if not email:
+        return book_send(jid, a, "can you send your email? the calendar invite goes there", dry)
+    today = f"{agent_now(t):%Y-%m-%d}"
+    count = flag(t, "bookings-day") or ""
+    n = int(count.split()[1]) if count.startswith(today + " ") else 0
+    if n >= BOOK_PER_DAY:
+        return book_link(jid, a, t, f"the {BOOK_PER_DAY} bookings a day are used", dry)
+    label = f"{book_label(when)} amsterdam time"
+    if dry:
+        return book_send(jid, a, f"(would book {label} for {name or 'them'} <{email}>)", dry)
+    flag(t, "bookings-day", f"{today} {n + 1}")
+    flag(a, "booked", f"{label} (pending)")  # before the call: a crash never books twice (at most once on purpose)
+    user, slug = t["booking"].split("/")
+    body = {"start": when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"), "username": user,
+            "eventTypeSlug": slug, "attendee": {"name": name or f"+{a.get('lead_number', '')}", "email": email,
+                                                "timeZone": book_tz(t), "language": "en"}}
+    try:
+        d = cal_api("bookings", body=body, version="2024-08-13").get("data") or {}
+    except urllib.error.HTTPError as e:  # cal.com said no: nothing was booked
+        flag(a, "booked", "")
+        return book_link(jid, a, t, f"cal.com refused: HTTP {e.code} {e.read(300).decode('utf-8', 'replace')}", dry)
+    except (OSError, ValueError) as e:  # unknown: maybe booked. Never a second try; the owner checks
+        flag(a, "booked", f"{label} (unknown, check the calendar)")
+        book_send(jid, a, "daniel will confirm the time with you", dry)
+        return agent_note(a["name"], f"Call booking for {label} ({email}) maybe failed ({e}). Check the calendar "
+                                     f"and tell them; the agent will not book again in this chat.")
+    meet = next((v for v in (d.get("meetingUrl"), d.get("location")) if isinstance(v, str)
+                 and v.startswith("https://")), "")
+    flag(a, "booked", label)
+    book_send(jid, a, f"booked: {label}, 30 min with daniel" + (f"\nmeet: {meet}" if meet else "")
+              + f"\nthe invite went to {email}", dry)
+    agent_note(a["name"], f"Call booked +{a.get('lead_number', '')} {name}: {label} ({email})"
+                          + ("" if meet else ", no Meet link in cal.com's answer"))
 
 
 def route(msg_id, chat, sender, content, media_type):
