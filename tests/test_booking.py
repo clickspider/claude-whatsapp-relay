@@ -305,5 +305,11 @@ class Booking(unittest.TestCase):
         self.assertIn("the invite went to their email", self.prompt())
 
 
+    def test_r3_stray_marker_forms_never_reach_the_chat(self):
+        with Patch(CFG=self.cfg, agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            for m in ("@@ BOOK: x", "\uff20\uff20\uff22\uff2f\uff2f\uff2b: x", "@@_BOOK: x", "@@B OOK: x"):
+                self.assertEqual(relay.book_take(self.lead, m, False), ("", []), m)
+
+
 if __name__ == "__main__":
     unittest.main()

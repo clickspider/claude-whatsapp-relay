@@ -3917,11 +3917,16 @@ def contact_turn(jid, a, msg_id, text, media_type, dry=False, sender=""):
     books = []
     if a.get("lead_of"):  # #242: the booking line never reaches the chat
         out, books = book_take(a, out, a.get("trust") == "draft" or parse(out)[1]["HOLD"])
-        if books and not dry:  # r2 R1: on disk before the agent's own text goes out
-            flag(a, "book-request", books[0])
+        if books and not dry and not flag(a, "booked"):  # r2 R1: on disk before the agent's own text goes out
+            flag(a, "book-request", books[0])  # r3 N2: never for a chat that already has a booking
     mark_sending(msg_id)
     try:
-        deliver(jid, a, out, dry, refs=refs)
+        try:
+            deliver(jid, a, out, dry, refs=refs)
+        except Exception:  # r3 N1: a send error (no crash) never leaves a request for a booking days later
+            if books and not dry:
+                flag(a, "book-request", "")
+            raise
         for line in books:
             book_run(jid, a, line, dry)
     finally:
@@ -4789,7 +4794,7 @@ def lead_claim(chat, content, media_type):
 CAL_API = "https://api.cal.com/v2"
 CAL_BOOK_VERSION = "2026-02-25"  # the create-booking docs, 23 Nov 2026: "Must be set to 2026-02-25"
 BOOK_RE = re.compile(r"^\s*@@BOOK\b\s*:?\s*(.*)$")
-BOOK_STRAY_RE = re.compile(r"[@＠]\W{0,3}[@＠]\W{0,3}[BＢ][OＯ][OＯ][KＫ]", re.I)  # r2 R7: '@@ BOOK', full-width
+BOOK_STRAY_RE = re.compile(r"[@＠][\W_]{0,3}[@＠][\W_]{0,3}[BＢ][\W_]{0,2}[OＯ][\W_]{0,2}[OＯ][\W_]{0,2}[KＫ]", re.I)  # r2 R7: '@@ BOOK', full-width
 BOOK_HOURS = (10, 17)  # ponytail: the owner's work hours (23 Nov); a config key when an owner needs other hours
 BOOK_LEN = 30  # minutes; ponytail: the event length cal.com has (quickchat = 30), read it from cal.com if it changes
 BOOK_DAYS = 14
