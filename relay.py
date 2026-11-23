@@ -3684,8 +3684,16 @@ def agent_note(name, note, dry=False):
 def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False, state=None):
     """Route the agent's answer: to the chat, or held for the owner, plus notes to the owner.
     state (a dict, #242 gate F-2): gets "held" = True when the answer did not go out as written (held for the
-    owner, or nothing sent because of a refused file or a work-report cut)."""
+    owner, or nothing sent because of a refused file or a work-report line that may be words for the reader).
+    A whole answer cut as a work report is not "held": a booking in that turn goes on (gate r2 N-4)."""
     state = {} if state is None else state
+    if a.get("lead_of"):  # gate r2 N-1: an approved draft or a poll answer never shows a @@BOOK line to the lead
+        lines = (out or "").splitlines()
+        kept = [l for l in lines if not (BOOK_RE.match(l) or BOOK_STRAY_RE.search(l))]
+        if len(kept) != len(lines):
+            out = "\n".join(kept).strip()
+            agent_note(a["name"], "A @@BOOK line outside the lead's own turn was cut from the message; nothing "
+                                  "was booked.", dry)
     out, emoji = take_react(apply_fixes(OWNER if dry else jid, out))
     out = SKIP_RE.sub("", out).strip()
     body, m = parse(out)
@@ -4949,15 +4957,25 @@ def book_recover(a):
     if not line or not booking_template(a):
         return flag(a, "book-request", "") if line else None
     done = flag(a, "booked") or ""
-    if not done:  # gate F-1: never book blind after a restart (a /stop, pause or live = false may be why)
-        agent_note(a["name"], f"A call booking was cut by a restart and NOT made: {line[:160]}. Ask them again "
-                              f"if it is still wanted.")
-    elif done.endswith(")"):
+    if not done:  # gate F-1: never book blind after a restart (a /stop, pause or live = false may be why).
+        return enqueue(a["name"], lambda: book_cut_note(a))  # r2 N-2: behind a resumed turn of this lead
+    if done.endswith(")"):
         book_unknown(a["jid"], a, done.rsplit(" (", 1)[0], "the relay restarted during the booking")
     else:
         agent_note(a["name"], f"Call booked +{a.get('lead_number', '')}: {done}. The relay restarted right after, "
                               f"so the confirmation to them may not have gone out (cal.com emails them the invite).")
     flag(a, "book-request", "")
+
+
+def book_cut_note(a):
+    """Runs on the lead's worker, after a resumed turn: a request still there with no booking = it was not made.
+    A resumed turn that booked (or ended its own request) leaves nothing to say. A /stop that drops this job leaves
+    the request on disk: the note comes at the next start, never a booking."""
+    line = flag(a, "book-request")
+    if line and not flag(a, "booked"):
+        agent_note(a["name"], f"A call booking was cut by a restart or a /stop and NOT made: {line[:160]}. Ask "
+                              f"them again if it is still wanted.")
+        flag(a, "book-request", "")
 
 
 def book_recover_all():

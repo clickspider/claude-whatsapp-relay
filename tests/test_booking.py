@@ -225,11 +225,11 @@ class Booking(unittest.TestCase):
         line = f"{at(2, 10).isoformat()} | a@b.co | A"
         relay.flag(self.lead, "book-request", line)  # crash before the POST: no 'booked'
         ran = []
-        with Patch(CFG=self.cfg, cal_api=self.cal, enqueue=lambda k, fn: ran.append(k),
+        with Patch(CFG=self.cfg, cal_api=self.cal, enqueue=lambda k, fn: ran.append(k) or fn(),
                    agent_note=lambda n, t, dry=False: self.notes.append(t)):
             relay.book_recover(self.lead)
-        self.assertEqual((ran, self.posts), ([], []))  # gate F-1: never booked blind after a restart
-        self.assertIn("cut by a restart and NOT made", self.notes[-1])
+        self.assertEqual((ran, self.posts), ([self.lead["name"]], []))  # gate F-1: never booked blind; N-2: queued
+        self.assertIn("NOT made", self.notes[-1])
         self.assertIsNone(relay.flag(self.lead, "book-request"))
         relay.flag(self.lead, "book-request", line)
         relay.flag(self.lead, "booked", "tue 24 nov 10:00 amsterdam time (pending)")  # crash after it
@@ -393,6 +393,41 @@ class Booking(unittest.TestCase):
         relay.flag(self.lead, "booked", "")
         self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A<script>x</script>")
         self.assertEqual(self.posts[-1][0]["attendee"]["name"], "A script x script")
+
+
+    def test_n1_deliver_never_shows_a_book_line_to_the_lead(self):
+        with Patch(CFG=self.cfg, OWNER="own@s", send_text=lambda c, t, **k: self.sent.append((c, t)),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t), log_thread=lambda *x, **k: None,
+                   ask=lambda *x, **k: None, sending_text=lambda *x: None, pick_quote=lambda *x, **k: None,
+                   pick_react=lambda *x: None):
+            relay.deliver(LEAD_JID, self.lead, "sure, see you\n@@BOOK: 2026-11-25T10:00:00+01:00 | a@b.co | A",
+                          False)
+        self.assertEqual(self.to_lead(), ["sure, see you"])
+        self.assertIn("outside the lead's own turn", self.notes[0])
+        self.assertEqual(self.posts, [])
+
+    def test_n2_no_cut_note_when_the_resumed_turn_booked(self):
+        relay.flag(self.lead, "book-request", "x | a@b.co")
+        jobs = []
+        with Patch(CFG=self.cfg, enqueue=lambda k, fn: jobs.append(fn),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t)):
+            relay.book_recover_all()
+            relay.flag(self.lead, "booked", "wed 25 nov 10:00 amsterdam time")  # the resumed turn booked first,
+            jobs[0]()  # and its confirmation send failed, so its request is still on disk
+        self.assertFalse(any("NOT made" in n for n in self.notes))
+
+    def test_n3_refused_file_marks_held_and_status_error_with_uid_is_unknown(self):
+        st = {}
+        with Patch(CFG=self.cfg, OWNER="own@s", send_text=lambda c, t, **k: self.sent.append((c, t)),
+                   agent_note=lambda n, t, dry=False: self.notes.append(t), log_thread=lambda *x, **k: None,
+                   sending_text=lambda *x: None):
+            relay.deliver(LEAD_JID, dict(self.lead, files=False), "here it is\n@@FILE: x.pdf", False, state=st)
+        self.assertTrue(st.get("held"))
+        orig = self.cal
+        self.cal = lambda path, params=None, body=None, version="": (
+            orig(path, params) if path == "slots" else {"status": "error", "data": {"uid": "u1"}})
+        self.run_book(f"{at(2, 10).isoformat()} | a@b.co | A")
+        self.assertIn("unknown", relay.flag(self.lead, "booked"))
 
 
 if __name__ == "__main__":
