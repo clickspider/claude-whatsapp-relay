@@ -358,5 +358,56 @@ class ReviewF6(Attach):
         self.assertNotIn("cut:", gd.cut("short"))
 
 
+# The exact MIME the claude.ai connector stored for a test draft on 25 Nov 2026 (#264), recipient added.
+CONNECTOR = """To: a@example.nl\r
+Subject: test\r
+MIME-Version: 1.0\r
+Content-Type: multipart/alternative; boundary="B"\r
+\r
+--B\r
+Content-Type: text/plain; charset=UTF-8; format=flowed\r
+Content-Transfer-Encoding: quoted-printable\r
+\r
+test plain https://www.google.com/url?q=3Dhttps://houseofbuilders.nl&source=\r
+=3Dgmail&ust=3D1795711554841000&sa=3DE and (https://www.google.com/url?q=3D=\r
+https://example.com/a?x%3D1%26y%3D2%23top&source=3Dgmail&ust=3D179571155484=\r
+1000&sa=3DE).\r
+--B\r
+Content-Type: text/html; charset=UTF-8\r
+Content-Transfer-Encoding: 7bit\r
+\r
+<p>test html <a href="https://www.google.com/url?q=https://houseofbuilders.nl&amp;source=gmail&amp;ust=1795711554841000&amp;sa=E">houseofbuilders.nl</a> and <a href="https://www.google.com/url?q=https://example.com/a?x%3D1%26y%3D2%23top&amp;source=gmail&amp;ust=1795711554841000&amp;sa=E">https://example.com/a?x=1&amp;y=2#top</a></p>\r
+--B--\r
+"""
+
+
+class Unwrap(unittest.TestCase):
+    setUp, write_conf, cmd = Attach.setUp, Attach.write_conf, Attach.cmd  # the same fake Gmail, not its tests
+
+    def test_unwrap_puts_the_real_links_back(self):
+        self.raw = CONNECTOR.encode()
+        out = self.cmd("unwrap")
+        self.assertIn("UNWRAPPED", out)
+        self.assertEqual(len(self.puts), 1)
+        self.assertEqual(self.puts[0]["message"]["threadId"], "t1")
+        msg = email.message_from_bytes(self.raw, policy=email.policy.default)
+        plain, html = (p.get_content() for p in gs.text_parts(msg))
+        self.assertEqual(gs.redirects(msg), [])
+        self.assertIn("test plain https://houseofbuilders.nl and (https://example.com/a?x=1&y=2#top).", plain)
+        self.assertIn('<a href="https://houseofbuilders.nl">houseofbuilders.nl</a>', html)
+        self.assertIn('<a href="https://example.com/a?x=1&amp;y=2#top">', html)
+        self.assertEqual(msg["To"], "a@example.nl")
+        self.assertIn("NOT", self.cmd("attach", self.pdf))  # no vote came from the unwrap
+        self.assertIn("Nothing to unwrap", self.cmd("unwrap"))  # a second run changes nothing
+        self.assertEqual(len(self.puts), 1)
+
+    def test_only_http_links_come_back(self):
+        t = "https://www.google.com/url?q=javascript:alert(1)&sa=E"
+        self.assertEqual(gs.unwrap(t), t)
+        self.raw = MAIL.replace("Hi, see the file.", t).encode()
+        self.assertIn("NOT UNWRAPPED", self.cmd("unwrap"))
+        self.assertEqual(self.puts, [])
+
+
 if __name__ == "__main__":
     unittest.main()

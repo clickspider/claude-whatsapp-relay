@@ -4,6 +4,7 @@ exact files, given BEFORE the upload (Daniel + Instinct 12:25, poll 14:27, 6 Nov
 
 Usage: python3 -I scripts/gmail_draft.py show   <draft-id> <file> [<file> ...]
        python3 -I scripts/gmail_draft.py attach <draft-id> <file> [<file> ...]
+       python3 -I scripts/gmail_draft.py unwrap <draft-id>
 The config is the relay's RELAY_CONFIG (gs.CONF), never an argument.
 
 Why a gate here too: an upload to a draft already moves the file out of the dossier, even when it is never sent,
@@ -16,6 +17,9 @@ attach: only when the slot is this draft, the recipients and files are exactly t
         show again; the hashed bytes are the uploaded bytes), and gs.vote_ok passes. Then it reads the draft (raw
         MIME), adds the files, saves it with drafts.update in the same thread and reads it back. Every attach gets
         one line with its outcome in mail-attach/attach.log.
+unwrap: (#264) puts the real links back in a draft the claude.ai connector made: each google.com/url?q=X
+        redirect in the text and html parts becomes X. Nothing else in the mail changes and no file is uploaded,
+        so no vote; the new text has a new hash, so any older show is void. One line in mail-send/unwrap.log.
 The changed draft needs its own gmail_send.py show and a new vote before any send: one vote never does both.
 Files: only real files inside mail.attach_dir (no setting = nothing is attached), symlinks resolved first, never
 hidden paths (.git, .env) or mail.attach_deny matches, at most MAX_MB together. Uses the gmail.compose token of
@@ -87,10 +91,54 @@ def fingerprint(did, msg, files):
     return h.hexdigest()
 
 
+def unwrap(conf, did):
+    """#264: the connector's google.com/url redirects back to the real links, then read back and check."""
+    m, here, state = gs.conf_paths(conf)
+    tok = gs.access(m, here)
+    d = gs.api(tok, f"drafts/{did}?format=raw")["message"]
+    msg = gs.parse(d["raw"])
+    n = 0
+    for part in gs.text_parts(msg):
+        kind = part.get_content_subtype()
+        old = part.get_content()
+        new = gs.unwrap(old, html=kind == "html")
+        if new != old:
+            part.set_content(new, subtype=kind, charset="utf-8")
+            n += 1
+    if not n:
+        left = gs.redirects(msg)
+        if left:
+            sys.exit(f"NOT UNWRAPPED: {len(left)} google.com/url link(s) of another form; make the draft again "
+                     "without them. Nothing changed.")
+        print("Nothing to unwrap: the draft has no google.com/url links.")
+        return
+    body = {"id": did, "message": {"raw": base64.urlsafe_b64encode(msg.as_bytes()).decode()}}
+    if d.get("threadId"):
+        body["message"]["threadId"] = d["threadId"]
+    # ponytail: no re-read right before the PUT (attach has one); an edit in Gmail in those seconds is lost,
+    # and the owner still reads the whole mail at the next show before any vote
+    new_id = put(tok, did, body).get("id", did)
+    _, back = gs.draft(tok, new_id)
+    left = gs.redirects(back)
+    log = os.path.join(state, "mail-send", "unwrap.log")
+    os.makedirs(os.path.dirname(log), mode=0o700, exist_ok=True)
+    with open(log, "a") as f:
+        f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "draft": did, "parts": n,
+                            "left": len(left)}) + "\n")
+    if left:
+        sys.exit(f"NOT CLEAN: draft {new_id} still has {len(left)} google.com/url link(s). Look in Gmail.")
+    print(f"UNWRAPPED: draft {new_id}, real links back in {n} part(s), no google.com/url left. "
+          f"Run gmail_send.py show {new_id} again for a new poll.")
+
+
 def main(argv):
     conf = gs.CONF  # the relay's RELAY_CONFIG, never a config path from argv (review #139 F1, N6)
     if not conf:
         sys.exit("NOT ATTACHED: RELAY_CONFIG is not set (run this from the relay).")
+    if argv[:1] == ["unwrap"]:
+        if len(argv) != 2 or not gs.ID_RE.match(argv[1]):
+            sys.exit(__doc__)
+        return unwrap(os.path.abspath(os.path.expanduser(conf)), argv[1])
     if len(argv) < 3 or argv[0] not in ("show", "attach") or not gs.ID_RE.match(argv[1]):
         sys.exit(__doc__)
     cmd, did = argv[0], argv[1]

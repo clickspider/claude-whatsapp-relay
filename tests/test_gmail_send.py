@@ -63,6 +63,16 @@ class SendGate(unittest.TestCase):
         gs.save(os.path.join(self.tmp, "mail-send", "pending.json"),
                 dict(self.slot(), vote={"poll": poll, "choice": choice, "time": time.time() + later}))
 
+    def test_google_redirect_links_are_refused(self):
+        """#264: the claude.ai connector writes links as google.com/url redirects; show and send refuse them."""
+        self.body = "see https://www.google.com/url?q=https://houseofbuilders.nl&source=gmail&ust=1&sa=E"
+        out = self.run_cmd("show")
+        self.assertIn("NOT SHOWN", out)
+        self.assertIn(f"gmail_draft.py unwrap {DRAFT}", out)
+        self.assertEqual(self.slot(), {})  # nothing reaches the owner's poll
+        self.assertIn("NOT SENT", self.run_cmd("send"))
+        self.assertEqual(self.sent, [])
+
     def test_no_vote_means_no_send(self):
         self.assertIn("not shown", self.run_cmd("send"))  # never shown
         out = self.run_cmd("show")

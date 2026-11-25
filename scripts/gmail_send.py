@@ -23,7 +23,7 @@ Access: a separate gmail.compose refresh token in the Keychain (mail.send_keycha
 'scripts/gmail_auth.py <config> --send'); the mail watch keeps its read-only token. This script never deletes,
 archives, labels or marks mail."""
 import base64, contextlib, quopri, email, email.policy, email.utils, fcntl, hashlib, json, os, re, shutil, subprocess, sys, time, tomllib
-from html import unescape
+from html import escape, unescape
 import urllib.parse, urllib.request
 
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/"
@@ -179,6 +179,32 @@ def describe(msg, old=None):
     return "\n".join(lines) + "\n\n" + text.strip() + (f"\n\n{quoted}" if quoted else "")
 
 
+# #264 (25 Nov 2026): the claude.ai Gmail connector stores every link as a google.com/url?q=<link>&source=gmail
+# &ust=...&sa=E redirect, in the text AND the html part. GOOGLE_URL finds any such link (show refuses);
+# REDIRECT is the exact connector form that unwrap() turns back into the real link.
+GOOGLE_URL = re.compile(r"https?://(?:www\.)?google\.com/url\?[^\s\"'<>]*", re.I)
+REDIRECT = re.compile(r"https?://(?:www\.)?google\.com/url\?q=([^&\s\"'<>]+)(?:&(?:amp;)?(?:source|ust|usg|sa)=[\w.-]*)*", re.I)
+
+
+def unwrap(text, html=False):
+    """text with each connector redirect replaced by its real link; only an http(s) link is put back."""
+    def one(mo):
+        u = urllib.parse.unquote(unescape(mo.group(1)))
+        if not re.match(r"https?://[^\s\"'<>]+$", u, re.I):
+            return mo.group(0)
+        return escape(u) if html else u
+    return REDIRECT.sub(one, text)
+
+
+def text_parts(msg):
+    return [p for p in msg.walk() if p.get_content_type() in ("text/plain", "text/html") and not p.get_filename()]
+
+
+def redirects(msg):
+    """The google.com/url links left in the mail's text and html parts."""
+    return [mo.group(0) for p in text_parts(msg) for mo in GOOGLE_URL.finditer(p.get_content())]
+
+
 def strip_html(t):
     """Tags out (a line break where the mail breaks a line), entities decoded (review short round P2-3)."""
     return unescape(re.sub(r"<[^>]+>", " ", re.sub(r"(?i)<br\s*/?>|</(?:div|p|li|tr|blockquote|h\d)>", "\n", t)))
@@ -278,6 +304,10 @@ def main(argv):
     pending_path, log_path = os.path.join(state, "mail-send", "pending.json"), os.path.join(state, "mail-send", "sent.log")  # also gmail_draft's slot
     tok = access(m, here)
     h, msg, tid = draft(tok, did, thread=True)
+    if redirects(msg):  # #264: never show (or send) a mail whose links go through google.com/url
+        sys.exit(f"NOT {'SHOWN' if cmd == 'show' else 'SENT'}: the draft has {len(redirects(msg))} google.com/url "
+                 f"redirect link(s) instead of the real link (the claude.ai Gmail connector writes them). Run: "
+                 f"gmail_draft.py unwrap {did}, then show again. Nothing changed.")
     if cmd == "show":
         old = thread_old(m, here, tid, msg)
         text = describe(msg, old)
