@@ -103,7 +103,10 @@ def unwrap(conf, did):
         old = part.get_content()
         new = gs.unwrap(old, html=kind == "html")
         if new != old:
+            flowed = part.get_param("format") == "flowed"
             part.set_content(new, subtype=kind, charset="utf-8")
+            if flowed:  # review #264 F3: keep soft line breaks soft
+                part.set_param("format", "flowed")
             n += 1
     if not n:
         left = gs.redirects(msg)

@@ -183,13 +183,14 @@ def describe(msg, old=None):
 # &ust=...&sa=E redirect, in the text AND the html part. GOOGLE_URL finds any such link (show refuses);
 # REDIRECT is the exact connector form that unwrap() turns back into the real link.
 GOOGLE_URL = re.compile(r"https?://(?:www\.)?google\.com/url\?[^\s\"'<>]*", re.I)
-REDIRECT = re.compile(r"https?://(?:www\.)?google\.com/url\?q=([^&\s\"'<>]+)(?:&(?:amp;)?(?:source|ust|usg|sa)=[\w.-]*)*", re.I)
+REDIRECT = re.compile(r"https?://(?:www\.)?google\.com/url\?q=([^&\s\"'<>]+)(?=&|[\s\"'<>]|$)"
+                      r"(?:&(?:amp;)?(?:source|ust|usg|sa)=[\w-]*)*(?![\w&-])", re.I)  # review #264 F1/F2
 
 
 def unwrap(text, html=False):
     """text with each connector redirect replaced by its real link; only an http(s) link is put back."""
     def one(mo):
-        u = urllib.parse.unquote(unescape(mo.group(1)))
+        u = urllib.parse.unquote(mo.group(1))
         if not re.match(r"https?://[^\s\"'<>]+$", u, re.I):
             return mo.group(0)
         return escape(u) if html else u
@@ -197,7 +198,10 @@ def unwrap(text, html=False):
 
 
 def text_parts(msg):
-    return [p for p in msg.walk() if p.get_content_type() in ("text/plain", "text/html") and not p.get_filename()]
+    """The mail's own text and html parts; never a file or an attached mail (message/rfc822, review #264 F4)."""
+    if msg.get_content_maintype() == "multipart":
+        return [q for p in msg.iter_parts() for q in text_parts(p)]
+    return [msg] if msg.get_content_type() in ("text/plain", "text/html") and not msg.get_filename() else []
 
 
 def redirects(msg):

@@ -397,9 +397,29 @@ class Unwrap(unittest.TestCase):
         self.assertIn('<a href="https://houseofbuilders.nl">houseofbuilders.nl</a>', html)
         self.assertIn('<a href="https://example.com/a?x=1&amp;y=2#top">', html)
         self.assertEqual(msg["To"], "a@example.nl")
-        self.assertIn("NOT", self.cmd("attach", self.pdf))  # no vote came from the unwrap
+        self.assertEqual(msg.get_body(("plain",)).get_param("format"), "flowed")  # review F3
+        with open(os.path.join(self.tmp, "mail-send", "unwrap.log")) as f:
+            self.assertEqual(json.loads(f.read().splitlines()[-1])["parts"], 2)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "mail-send", "pending.json")))  # no slot, no vote
+        self.assertIn("not shown to the owner", self.cmd("attach", self.pdf))
         self.assertIn("Nothing to unwrap", self.cmd("unwrap"))  # a second run changes nothing
         self.assertEqual(len(self.puts), 1)
+
+    def test_a_save_that_keeps_redirects_is_not_clean(self):
+        self.raw, self.drop_on_save = CONNECTOR.encode(), True
+        self.assertIn("NOT CLEAN", self.cmd("unwrap"))
+
+    def test_regex_edges(self):  # review #264 F1, F2
+        self.assertEqual(gs.unwrap("see https://www.google.com/url?q=https://a.nl&source=gmail&ust=1&sa=E."),
+                         "see https://a.nl.")
+        t = "https://www.google.com/url?q=https://meet.google.com/abc&sa=D&source=calendar&usd=2&usg=X"
+        self.assertEqual(gs.unwrap(t), t)  # an unknown parameter: left wrapped, so show still refuses
+
+    def test_files_and_attached_mails_are_not_touched(self):  # review #264 F4
+        msg = email.message_from_bytes(CONNECTOR.encode(), policy=email.policy.default)
+        msg.add_attachment(b"https://www.google.com/url?q=https://a.nl&sa=E", maintype="text", subtype="plain",
+                           filename="notes.txt")
+        self.assertEqual(len(gs.text_parts(msg)), 2)
 
     def test_only_http_links_come_back(self):
         t = "https://www.google.com/url?q=javascript:alert(1)&sa=E"
