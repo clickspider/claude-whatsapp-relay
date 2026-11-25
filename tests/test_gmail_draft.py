@@ -419,7 +419,12 @@ class Unwrap(unittest.TestCase):
         msg = email.message_from_bytes(CONNECTOR.encode(), policy=email.policy.default)
         msg.add_attachment(b"https://www.google.com/url?q=https://a.nl&sa=E", maintype="text", subtype="plain",
                            filename="notes.txt")
+        fwd = email.message_from_string("Subject: fwd\n\nhttps://www.google.com/url?q=https://b.nl&sa=E\n",
+                                        policy=email.policy.default)
+        msg.add_attachment(fwd)  # an attached mail (message/rfc822): never refused, never edited
         self.assertEqual(len(gs.text_parts(msg)), 2)
+        self.assertEqual(gs.redirects(msg), gs.redirects(email.message_from_bytes(CONNECTOR.encode(),
+                                                                                  policy=email.policy.default)))
 
     def test_only_http_links_come_back(self):
         t = "https://www.google.com/url?q=javascript:alert(1)&sa=E"
