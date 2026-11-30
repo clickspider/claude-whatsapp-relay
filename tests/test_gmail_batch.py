@@ -163,6 +163,42 @@ class Batch(unittest.TestCase):
             self.run_cmd("show-batch", IDS[:2])
         self.assertEqual([os.path.basename(f) for f in self.slot()["files"]], ["1-CV.pdf", "2-CV.pdf"])
 
+    def test_a_moved_line_gives_another_summary(self):  # review #285 R2-2 (F1)
+        base = TEMPLATE.format(name="Anna")
+        self.bodies[IDS[1]] = base.replace("would you", "Not this one:\nwould you")
+        self.bodies[IDS[2]] = base.replace("i run", "Not this one:\ni run")
+        out = self.run_cmd("show-batch")
+        self.assertIn("+ 4: Not this one:", out)
+        self.assertIn("+ 3: Not this one:", out)
+
+    def test_a_kill_halfway_leaves_the_sent_lines(self):  # review #285 R2-2 (F3)
+        self.run_cmd("show-batch")
+        self.asked_and_voted(gs.SEND_ALL)
+        real = gs.api
+        def api(tok, path, body=None):
+            if body is not None and body["id"] == IDS[2]:
+                raise KeyboardInterrupt
+            return real(tok, path, body)
+        out = io.StringIO()
+        with mock.patch.object(gs, "api", api), mock.patch.object(gs, "CONF", self.conf), redirect_stdout(out):
+            with self.assertRaises(KeyboardInterrupt):
+                gs.main(["send-batch", *IDS])
+        self.assertEqual(out.getvalue().count("SENT: draft"), 2)
+
+    def test_a_draft_that_cannot_be_read_again_is_skipped(self):  # review #285 R2-1
+        self.run_cmd("show-batch")
+        self.asked_and_voted(gs.SEND_ALL)
+        real = gs.api
+        def api(tok, path, body=None):
+            if body is None and IDS[1] in path and self.sent:
+                raise TimeoutError("503")
+            return real(tok, path, body)
+        with mock.patch.object(gs, "api", api):
+            out = self.run_cmd("send-batch")
+        self.assertIn(f"NOT SENT: draft {IDS[1]} could not be read again", out)
+        self.assertIn("NOT ALL SENT: 2 of 3", out)
+        self.assertEqual(self.sent, [IDS[0], IDS[2]])
+
     def test_bad_ids_are_refused(self):
         for ids in (IDS[:1], IDS + IDS[:1], [f"r{i}0000000" for i in range(11)], IDS[:2] + ["/etc/x.toml"]):
             self.assertIn("2 to 10 different draft ids", self.run_cmd("show-batch", ids))

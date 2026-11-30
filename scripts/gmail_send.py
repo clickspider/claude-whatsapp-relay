@@ -396,9 +396,13 @@ def batch(cmd, ids, m, here, state, tok, pending_path, log_path):
     sent = 0
     for d, h, msg, _ in mails:
         # review #285 F4: the gap between check and send stays one mail long, not the whole batch
-        h2, msg = draft(tok, d)
-        ok, said = ((False, f"NOT SENT: draft {d} changed after it was shown (show it again for a new vote).")
-                    if h2 != h else send_one(tok, d, msg, p["poll"], log_path))
+        try:
+            h2, msg = draft(tok, d)
+        except Exception as e:  # review #285 R2-1: a failed read sends nothing; the next drafts still go
+            h2, said = None, f"NOT SENT: draft {d} could not be read again ({e}); show it again for a new vote."
+        else:
+            said = f"NOT SENT: draft {d} changed after it was shown (show it again for a new vote)."
+        ok, said = (False, said) if h2 != h else send_one(tok, d, msg, p["poll"], log_path)
         sent += ok
         print(said, flush=True)  # review #285 F3: a kill halfway still leaves the SENT lines of what went out
     if sent < len(mails):
