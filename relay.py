@@ -2658,6 +2658,7 @@ def thread_route(msg_id, text, media_type):
 ASK_RE = re.compile(r"^\s*@@ASK\s*:?\s*(.*)$")
 DRAFT_OPTIONS = ["Send", "Change", "Drop"]
 MAIL_SEND, MAIL_NO = "Send", "Don't send"  # = gmail_send.SEND, NO
+MAIL_SEND_ALL, MAIL_PICK = "Send all", "Pick some"  # = gmail_send.SEND_ALL, PICK: a batch poll (#285)
 _poll_lock = threading.Lock()
 
 
@@ -2734,19 +2735,22 @@ def mail_gate_ask():
     if old:
         return send_text(OWNER, "(a mail approval waited too long: nothing will be sent. Ask me to show it again.)")
     send_text(OWNER, p.get("summary") or "(a mail waits for approval)")
-    root = st(MAIL_COPIES) if p.get("kind") == "send" else None  # a send: the draft's own files, copied by show
+    batch = p.get("kind") == "batch"  # #285: 2-10 drafts, one vote
+    root = st(MAIL_COPIES) if p.get("kind") in ("send", "batch") else None  # a send: the draft's own files, copied by show
     if not all(send_owner_file(f, root) for f in p.get("files") or []):  # decision 14:27: the files BEFORE the poll
         return mail_gate_failed(p, "(a file did not reach you, so there is no poll: nothing will be sent. Ask me to show it again.)")
-    question = (f"{'Attach these files' if p.get('kind') == 'attach' else 'Send this mail'}? "
+    question = (f"Send these {len(p.get('drafts') or [])} mails?" if batch else
+                f"{'Attach these files' if p.get('kind') == 'attach' else 'Send this mail'}? "
                 f"{p.get('subject') or ''}").strip()[:255]
+    ok = MAIL_SEND_ALL if batch else MAIL_SEND
     try:
-        mid = api("poll", {"recipient": OWNER, "question": question, "options": [MAIL_SEND, MAIL_NO],
-                           "selectable_count": 1}).get("message_id")
+        mid = api("poll", {"recipient": OWNER, "question": question, "selectable_count": 1,
+                           "options": [MAIL_SEND_ALL, MAIL_PICK, MAIL_NO] if batch else [MAIL_SEND, MAIL_NO]}).get("message_id")
     except Exception:
         mid = None
     if not mid:
         return mail_gate_failed(p, "(could not make the approval poll: nothing will be sent. Ask me to show it again.)")
-    polls({mid: {"kind": "mailgate", "chat": OWNER, "question": question, "poll_id": mid}})
+    polls({mid: {"kind": "mailgate", "chat": OWNER, "question": question, "poll_id": mid, "ok": ok}})
     with mail_gate_lock():
         if load_state(MAIL_GATE).get("time") == p.get("time"):  # a newer show came meanwhile: this poll is void
             write(st(MAIL_GATE), json.dumps(dict(p, status="asked", poll=mid, asked=time.time())))
@@ -2783,7 +2787,8 @@ def mail_gate_retract(poll_id):
                     "That poll is closed: a newer mail replaced it. Your tap changes nothing.")
         if p.get("used"):  # review #148 N2: an attach never sends
             return ("Too late to change: the files were already being put on the draft. Nothing was sent."
-                    if p.get("kind") == "attach" else "Too late to change: that mail was already being sent.")
+                    if p.get("kind") == "attach" else "Too late to change: those mails were already being sent."
+                    if p.get("kind") == "batch" else "Too late to change: that mail was already being sent.")
         write(st(MAIL_GATE), json.dumps(dict(p, vote={"poll": poll_id, "choice": MAIL_NO, "time": time.time()})))
         return "Changed: not sent."
 
@@ -2809,7 +2814,7 @@ def mail_gate_reopen_tried(poll_id):
     """A Send tap after he took it back never reopens it (fail closed), but he is told (review short round P2-4)."""
     with mail_gate_lock():
         p = load_state(MAIL_GATE)
-    if p.get("poll") == poll_id and (p.get("vote") or {}).get("choice") == MAIL_NO and not p.get("used"):
+    if p.get("poll") == poll_id and (p.get("vote") or {}).get("choice") in (MAIL_NO, MAIL_PICK) and not p.get("used"):
         send_text(OWNER, "That vote is closed: nothing will be sent. Ask me to show the mail again.")
 
 
@@ -3313,7 +3318,7 @@ def on_vote(vote_id, chat, sender, poll_id, choice, resumed=False):
     rec = polls().get(poll_id)
     choice = (choice or "").split("\n")[0].strip()
     if rec and rec.get("kind") == "mailgate" and rec.get("done") and not resumed and rec["chat"] == chat:
-        if choice != MAIL_SEND:  # he changed his tap to Don't send (or took it back): that wins until used
+        if choice != rec.get("ok", MAIL_SEND):  # he changed his tap to Don't send (or took it back): that wins until used
             return send_text(OWNER, mail_gate_retract(poll_id))
         return mail_gate_reopen_tried(poll_id)
     if rec and rec.get("kind") in ("contactgate", "configgate") and rec.get("done") and not resumed and rec["chat"] == chat:
@@ -3383,7 +3388,9 @@ def vote_job(vote_id, chat, sender, rec, choice, name, jid, a):
     if rec["kind"] == "mailgate":  # on_vote checked: our poll, in the owner chat, acts once
         if not mail_gate_vote(rec.get("poll_id"), choice):
             return send_text(OWNER, "That mail is not waiting for this vote any more. Nothing was sent.")
-        if choice != MAIL_SEND:
+        if choice == MAIL_PICK:  # #285: nothing goes out on this vote; the picked ones get their own show and vote
+            send_text(OWNER, "OK, nothing sent yet. Write the numbers to send (for example: 1 3 4).")
+        elif choice != rec.get("ok", MAIL_SEND):
             send_text(OWNER, "OK, not sent.")
         return owner_add(vote_id, f"ANSWER to \"{rec['question']}\": {choice}", None)
     if rec["kind"] == "contactgate":  # on_vote checked: our poll, in the owner chat, acts once
@@ -5556,6 +5563,11 @@ MAIL_RULES = (
     "files) and a 'Send / Don\'t send' poll: do not ask in text and do not repeat it. A typed 'ok' never sends "
     "or attaches. Only when the vote comes back as Send, run '... gmail_send.py send <draft-id>' or '... "
     "gmail_draft.py attach <draft-id> <same files>'. One mail at a time: a new show replaces the old poll. "
+    "3 or more similar drafts ready to send at once (#285, Daniel 30 Nov 2026): never one poll each; run "
+    f"'python3 -I {HERE}/scripts/gmail_send.py show-batch <id1> <id2> ...' (up to 10) instead. The relay sends "
+    "the list and ONE 'Send all / Pick some / Don\'t send' poll. Only on 'Send all' run '... gmail_send.py "
+    "send-batch <the same ids, same order>'. On 'Pick some' he writes the numbers: show-batch (or show, for one) "
+    "with only those, for a new vote. "
     "An upload is already a file leaving the dossier, so it needs its own vote, and a send after it needs a "
     "new show and a new vote. The scripts refuse without that vote or when anything changed: then show again. "
     "Say an email went out only when the script printed SENT, a file is on it only when it printed ATTACHED. "

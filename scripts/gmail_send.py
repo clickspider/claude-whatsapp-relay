@@ -4,6 +4,8 @@ a poll since 6 Nov 2026 14:27: a typed "ok" never sends).
 
 Usage: python3 -I scripts/gmail_send.py show <draft-id>
        python3 -I scripts/gmail_send.py send <draft-id>
+       python3 -I scripts/gmail_send.py show-batch <draft-id> <draft-id> ...   (2 to 10 drafts, #285)
+       python3 -I scripts/gmail_send.py send-batch <the same ids, same order>
 The config is RELAY_CONFIG, set by the relay for the claude it starts; never an argument (review #139 F1, N6).
 
 show: prints To, Cc, Bcc, Subject, attachments and the text, and puts exactly this version (a hash of the whole
@@ -19,10 +21,15 @@ send: sends it (Gmail drafts.send) only when the slot is this draft, the draft i
       watch's read-only token proves them old (every quoted line is in an earlier mail of the thread, every
       hidden file has the bytes of a file in one). Anything not proven is shown. The hash, and so the vote,
       still covers the whole mail.
+show-batch / send-batch (Daniel 30 Nov 2026 22:31, #285: one vote for a batch of similar mails): the same gate for
+      2-10 drafts at once. show-batch puts every draft and its hash in the slot (kind "batch"); the owner reads
+      mail 1 in full and, for each other mail, its To/Subject and every line that differs from mail 1. The poll is
+      "Send all / Pick some / Don't send"; only "Send all" opens send-batch, for exactly those ids in that order,
+      each still exactly as shown. One vote = one batch: a crash halfway never sends the rest on the same vote.
 Access: a separate gmail.compose refresh token in the Keychain (mail.send_keychain_service, made by
 'scripts/gmail_auth.py <config> --send'); the mail watch keeps its read-only token. This script never deletes,
 archives, labels or marks mail."""
-import base64, contextlib, quopri, email, email.policy, email.utils, fcntl, hashlib, json, os, re, shutil, subprocess, sys, time, tomllib
+import base64, contextlib, difflib, quopri, email, email.policy, email.utils, fcntl, hashlib, json, os, re, shutil, subprocess, sys, time, tomllib
 from html import escape, unescape
 import urllib.parse, urllib.request
 
@@ -31,6 +38,7 @@ TOKEN = "https://oauth2.googleapis.com/token"
 CONF = os.environ.get("RELAY_CONFIG", "")  # set by the relay for the claude it starts; never from argv (#139 F1, N6)
 ID_RE = re.compile(r"^r-?\d{6,25}$")  # Gmail draft ids: 'r123...' or 'r-123...'
 OK_HOURS = 2
+BATCH_MAX = 10  # the poll has 3 options; the summary stays readable on a phone
 
 
 def conf_paths(conf):
@@ -264,6 +272,7 @@ def save(path, data):
 
 
 SEND, NO = "Send", "Don't send"  # the approval poll's options (Daniel 6 Nov 2026 14:27)
+SEND_ALL, PICK = "Send all", "Pick some"  # a batch poll: Send all / Pick some / Don't send (#285)
 
 
 def vote_ok(p):
@@ -273,7 +282,8 @@ def vote_ok(p):
     return ("the owner was not asked yet: the relay sends the mail and the poll after your reply" if not p.get("poll") else
             "the owner has not voted on the poll yet" if not v else
             "the vote is for another poll: run show again" if v.get("poll") != p["poll"] else
-            "the owner voted not to" if v.get("choice") != SEND else
+            "the owner picked some: run show-batch again with only those ids" if v.get("choice") == PICK else
+            "the owner voted not to" if v.get("choice") != (SEND_ALL if p.get("kind") == "batch" else SEND) else
             "the vote has a time in the future (clock changed?): run show again" if v.get("time", 0) > time.time() + 60 else
             "the show is too old: run show again" if time.time() - p.get("time", 0) > OK_HOURS * 3600 else
             "that vote already did its action: one vote = one action" if p.get("used") else "")
@@ -296,17 +306,109 @@ def request(path, entry):
         save(path, dict(entry, time=time.time(), status="requested"))
 
 
+def send_one(tok, did, msg, poll, log_path):
+    """drafts.send for one draft whose vote was checked and used. (True, SENT line) or (False, OUTCOME UNKNOWN line)."""
+    line = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "draft": did, "to": str(msg["To"] or ""),
+            "cc": str(msg["Cc"] or ""), "subject": str(msg["Subject"] or ""), "poll": poll}
+    os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
+    # The hash was checked a moment ago; drafts.send sends the draft as it is now. An edit in another Gmail
+    # client inside that gap goes out: the API has no "send only this version" (Instinct review, known limit).
+    try:
+        sent = api(tok, "drafts/send", {"id": did})
+    except Exception as e:  # a timeout can come after Gmail accepted it: never say SENT, never retry here
+        with open(log_path, "a") as f:
+            f.write(json.dumps(dict(line, outcome=f"UNKNOWN: {e}"), ensure_ascii=False) + "\n")
+        return False, (f"OUTCOME UNKNOWN: the send of draft {did} failed ({e}). It may have gone out: check Sent in "
+                       "Gmail before you send it again (that needs a new show and a new OK).")
+    line["message"] = sent.get("id", "")
+    with open(log_path, "a") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return True, f"SENT: draft {did} to {line['to']}, subject '{line['subject']}' (Gmail message {line['message']})."
+
+
+def fresh_files_dir(state, keep):
+    """mail-send/files with only the copies of the show `keep` left (one slot: older copies are void)."""
+    files_dir = os.path.join(state, "mail-send", "files")  # = relay MAIL_FILES
+    if os.path.islink(files_dir):  # review #148 N5: never clean (or write) through a planted link
+        sys.exit("NOT SHOWN: mail-send/files is a link, not a folder. Nothing changed.")
+    for gone in os.listdir(files_dir) if os.path.isdir(files_dir) else ():
+        if gone != keep:  # review short round P2-4: copies never cleaned
+            shutil.rmtree(os.path.join(files_dir, gone), ignore_errors=True)
+    return os.path.join(files_dir, keep)
+
+
+def describe_batch(mails):
+    """Mail 1 in full; every other mail: its own To/Subject/files lines and each text line that differs from mail 1
+    (#285). Nothing is hidden: a line not listed under a mail is the same as in mail 1."""
+    out, base = [f"{len(mails)} mails to send, one vote for all:"], None
+    for k, (_, _, msg, old) in enumerate(mails, 1):
+        head, _, body = describe(msg, old).partition("\n\n")
+        if base is None:
+            base = body.splitlines()
+            out.append(f"\n{k}. {head}\n\n{body}")
+            continue
+        diff = [l for l in difflib.ndiff(base, body.splitlines()) if l[:2] in ("+ ", "- ")]
+        out.append(f"\n{k}. {head}\n" + ("(same text as mail 1)" if not diff else
+                   "Text different from mail 1 (+ only in this mail, - only in mail 1):\n" + "\n".join(diff)))
+    return "\n".join(out)
+
+
+def batch(cmd, ids, m, here, state, tok, pending_path, log_path):
+    """show-batch / send-batch (#285): the one-mail gate for 2-10 drafts, one vote for all of them."""
+    mails = []
+    for did in ids:
+        h, msg, tid = draft(tok, did, thread=True)
+        if redirects(msg):  # #264, for every draft of the batch
+            sys.exit(f"NOT {'SHOWN' if cmd == 'show-batch' else 'SENT'}: draft {did} has google.com/url redirect "
+                     f"link(s) instead of the real link. Run: gmail_draft.py unwrap {did}, then show-batch again. "
+                     "Nothing changed.")
+        mails.append((did, h, msg, thread_old(m, here, tid, msg) if cmd == "show-batch" else None))
+    if cmd == "show-batch":
+        key = hashlib.sha256(" ".join(f"{d}:{h}" for d, h, _, _ in mails).encode()).hexdigest()
+        folder = fresh_files_dir(state, key)
+        files = [f for k, (_, _, msg, old) in enumerate(mails) for f in save_files(msg, os.path.join(folder, str(k)), old)]
+        text = describe_batch(mails)
+        request(pending_path, {"kind": "batch", "drafts": [{"draft": d, "hash": h, "to": str(msg["To"] or ""),
+                                                            "subject": str(msg["Subject"] or "")} for d, h, msg, _ in mails],
+                               "subject": f"{len(mails)} mails", "files": files, "summary": text})
+        print(text)
+        print(f"\nNothing is sent. After your reply the relay sends the owner this list and a '{SEND_ALL} / {PICK} / "
+              f"{NO}' poll. Do not ask in text and do not repeat the list. A typed 'ok' never sends. Only when the "
+              f"vote comes back as '{SEND_ALL}', run: gmail_send.py send-batch {' '.join(ids)}  On '{PICK}': ask "
+              "which numbers, then show-batch (or show, for one) with only those.")
+        return
+    with slot_lock(pending_path):
+        p = load(pending_path, {})
+        shown = [x.get("draft") for x in p.get("drafts", [])] if p.get("kind") == "batch" else None
+        changed = [d for (d, h, _, _), x in zip(mails, p.get("drafts", [])) if h != x.get("hash")]
+        why = ("these drafts were not shown to the owner together, in this order (run show-batch)" if shown != ids else
+               f"draft {changed[0]} changed after it was shown: run show-batch again" if changed else vote_ok(p))
+        if why:
+            sys.exit(f"NOT SENT: {why}. Nothing was sent.")
+        save(pending_path, dict(p, used=True))  # before the sends: a crash can never send twice on one vote
+    results = [send_one(tok, d, msg, p["poll"], log_path) for d, _, msg, _ in mails]
+    print("\n".join(r for _, r in results))
+    if not all(ok for ok, _ in results):
+        sys.exit(f"NOT ALL SENT: {sum(ok for ok, _ in results)} of {len(results)} sent; see OUTCOME UNKNOWN above.")
+
+
 def main(argv):
-    if len(argv) < 2 or argv[0] not in ("show", "send") or not ID_RE.match(argv[1]):
+    cmd, ids = (argv[0] if argv else ""), argv[1:]
+    if cmd in ("show-batch", "send-batch"):
+        if not 2 <= len(ids) <= BATCH_MAX or len(set(ids)) != len(ids) or not all(ID_RE.match(i) for i in ids):
+            sys.exit(f"show-batch / send-batch take 2 to {BATCH_MAX} different draft ids (one mail: show / send).\n" + __doc__)
+    elif cmd not in ("show", "send") or not ids or not ID_RE.match(ids[0]):
         sys.exit(__doc__)
-    cmd, did = argv[0], argv[1]
-    if len(argv) > 2:  # review #139 F1: a config from argv = a state folder the caller wrote
+    elif len(ids) > 1:  # review #139 F1: a config from argv = a state folder the caller wrote
         sys.exit("NOT SENT: the config comes from the relay (RELAY_CONFIG); no config argument.")
+    did = ids[0]
     if not CONF:
         sys.exit("NOT SENT: RELAY_CONFIG is not set (run this from the relay).")
     m, here, state = conf_paths(os.path.abspath(os.path.expanduser(CONF)))
     pending_path, log_path = os.path.join(state, "mail-send", "pending.json"), os.path.join(state, "mail-send", "sent.log")  # also gmail_draft's slot
     tok = access(m, here)
+    if cmd.endswith("-batch"):
+        return batch(cmd, ids, m, here, state, tok, pending_path, log_path)
     h, msg, tid = draft(tok, did, thread=True)
     if redirects(msg):  # #264: never show (or send) a mail whose links go through google.com/url
         sys.exit(f"NOT {'SHOWN' if cmd == 'show' else 'SENT'}: the draft has {len(redirects(msg))} google.com/url "
@@ -315,13 +417,7 @@ def main(argv):
     if cmd == "show":
         old = thread_old(m, here, tid, msg)
         text = describe(msg, old)
-        files_dir = os.path.join(state, "mail-send", "files")  # = relay MAIL_FILES
-        if os.path.islink(files_dir):  # review #148 N5: never clean (or write) through a planted link
-            sys.exit("NOT SHOWN: mail-send/files is a link, not a folder. Nothing changed.")
-        for gone in os.listdir(files_dir) if os.path.isdir(files_dir) else ():  # one slot: older copies are void
-            if gone != h:  # review short round P2-4: copies never cleaned
-                shutil.rmtree(os.path.join(files_dir, gone), ignore_errors=True)
-        files = save_files(msg, os.path.join(files_dir, h), old)
+        files = save_files(msg, fresh_files_dir(state, h), old)
         request(pending_path, {"kind": "send", "draft": did, "hash": h, "subject": str(msg["Subject"] or ""),
                                "files": files, "summary": "Mail to send:\n" + text})
         print(text)
@@ -336,22 +432,10 @@ def main(argv):
         if why:
             sys.exit(f"NOT SENT: {why}.")
         save(pending_path, dict(p, used=True))  # before the send: a crash can never send twice on one vote
-    line = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "draft": did, "to": str(msg["To"] or ""),
-            "cc": str(msg["Cc"] or ""), "subject": str(msg["Subject"] or ""), "poll": p["poll"]}
-    os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
-    # The hash was checked a moment ago; drafts.send sends the draft as it is now. An edit in another Gmail
-    # client inside that gap goes out: the API has no "send only this version" (Instinct review, known limit).
-    try:
-        sent = api(tok, "drafts/send", {"id": did})
-    except Exception as e:  # a timeout can come after Gmail accepted it: never say SENT, never retry here
-        with open(log_path, "a") as f:
-            f.write(json.dumps(dict(line, outcome=f"UNKNOWN: {e}"), ensure_ascii=False) + "\n")
-        sys.exit(f"OUTCOME UNKNOWN: the send of draft {did} failed ({e}). It may have gone out: check Sent in "
-                 "Gmail before you send it again (that needs a new show and a new OK).")
-    line["message"] = sent.get("id", "")
-    with open(log_path, "a") as f:
-        f.write(json.dumps(line, ensure_ascii=False) + "\n")
-    print(f"SENT: draft {did} to {line['to']}, subject '{line['subject']}' (Gmail message {line['message']}).")
+    ok, said = send_one(tok, did, msg, p["poll"], log_path)
+    if not ok:
+        sys.exit(said)
+    print(said)
 
 
 if __name__ == "__main__":
