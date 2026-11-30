@@ -29,12 +29,12 @@ class Batch(unittest.TestCase):
             f.write('[paths]\nstate_dir = "."\n[mail]\nuser = "me@gmail.com"\n')
         self.bodies = {d: TEMPLATE.format(name=n) for d, n in zip(IDS, ("Anna", "Bob", "Cleo"))}
         self.to = dict(zip(IDS, ("a@one.io", "b@two.io", "c@three.io")))
-        self.sent, self.fail = [], set()
+        self.sent, self.failing = [], set()
 
         def api(tok, path, body=None):
             if body is not None:
                 self.assertEqual(path, "drafts/send")
-                if body["id"] in self.fail:
+                if body["id"] in self.failing:
                     raise TimeoutError("timed out")
                 self.sent.append(body["id"])
                 return {"id": "m" + body["id"]}
@@ -69,7 +69,7 @@ class Batch(unittest.TestCase):
         self.assertEqual(out.count("i run a small builders circle"), 1)  # the shared text once
         for to, name in (("b@two.io", "Bob"), ("c@three.io", "Cleo")):
             self.assertIn(f"To: {to}", out)
-            self.assertIn(f"+ hi {name},", out)  # every line that differs is listed
+            self.assertIn(f"+ 1: hi {name},", out)  # every line that differs is listed, with its place
         p = self.slot()
         self.assertEqual((p["kind"], p["status"], [d["draft"] for d in p["drafts"]]), ("batch", "requested", IDS))
         self.assertEqual(p["summary"], out[:len(p["summary"])])
@@ -78,7 +78,7 @@ class Batch(unittest.TestCase):
     def test_an_added_line_in_one_mail_is_shown(self):
         self.bodies[IDS[2]] += "\nPS: wire the deposit to NL00BANK123"
         out = self.run_cmd("show-batch")
-        self.assertIn("+ PS: wire the deposit to NL00BANK123", out)
+        self.assertIn("+ 8: PS: wire the deposit to NL00BANK123", out)
 
     def test_send_all_sends_exactly_the_batch_once(self):
         self.run_cmd("show-batch")
@@ -128,13 +128,40 @@ class Batch(unittest.TestCase):
     def test_a_failed_send_is_unknown_and_the_rest_still_go(self):
         self.run_cmd("show-batch")
         self.asked_and_voted(gs.SEND_ALL)
-        self.fail = {IDS[1]}
+        self.failing = {IDS[1]}
         out = self.run_cmd("send-batch")
         self.assertIn(f"OUTCOME UNKNOWN: the send of draft {IDS[1]}", out)
         self.assertIn("NOT ALL SENT: 2 of 3", out)
+        self.assertLess(out.index(f"SENT: draft {IDS[0]}"), out.index("OUTCOME UNKNOWN"))
         self.assertEqual(self.sent, [IDS[0], IDS[2]])
-        self.fail = set()
+        self.failing = set()
         self.assertIn("one vote = one action", self.run_cmd("send-batch"))  # never again on the same vote
+
+    def test_a_draft_changed_during_the_batch_is_not_sent(self):  # review #285 F4
+        self.run_cmd("show-batch")
+        self.asked_and_voted(gs.SEND_ALL)
+        real = gs.api
+        def api(tok, path, body=None):
+            if body is not None and body["id"] == IDS[1]:
+                self.bodies[IDS[2]] += "\nedited meanwhile"
+            return real(tok, path, body)
+        with mock.patch.object(gs, "api", api):
+            out = self.run_cmd("send-batch")
+        self.assertIn(f"NOT SENT: draft {IDS[2]} changed", out)
+        self.assertEqual(self.sent, IDS[:2])
+
+    def test_files_are_named_after_their_mail(self):  # review #285 F2
+        from email.message import EmailMessage
+        msgs = []
+        for i, to in enumerate(("a@one.io", "b@two.io")):
+            m = EmailMessage()
+            m["To"], m["Subject"] = to, "x"
+            m.set_content("hi")
+            m.add_attachment(bytes([i]), maintype="application", subtype="pdf", filename="CV.pdf")
+            msgs.append(gs.email.message_from_bytes(m.as_bytes(), policy=gs.email.policy.default))
+        with mock.patch.object(gs, "draft", side_effect=[(f"h{i}", m, "") for i, m in enumerate(msgs)]):
+            self.run_cmd("show-batch", IDS[:2])
+        self.assertEqual([os.path.basename(f) for f in self.slot()["files"]], ["1-CV.pdf", "2-CV.pdf"])
 
     def test_bad_ids_are_refused(self):
         for ids in (IDS[:1], IDS + IDS[:1], [f"r{i}0000000" for i in range(11)], IDS[:2] + ["/etc/x.toml"]):
@@ -172,7 +199,8 @@ class RelayBatch(unittest.TestCase):
         relay.on_vote("v2", relay.OWNER, relay.OWNER, "P1", relay.MAIL_SEND_ALL)  # same tap again: nothing
         self.assertNotIn("Changed: not sent.", self.texts)
         relay.on_vote("v3", relay.OWNER, relay.OWNER, "P1", relay.MAIL_PICK)
-        self.assertEqual(self.texts[-1], "Changed: not sent.")
+        self.assertIn("Write the numbers", self.texts[-1])  # review #285 F5
+        self.assertIn(": Pick some", self.added[-1][1])
         self.assertNotEqual(gs.vote_ok(gs.load(self.path, {})), "")
 
     def test_pick_some_sends_nothing_and_asks_the_numbers(self):
@@ -185,6 +213,20 @@ class RelayBatch(unittest.TestCase):
         relay.on_vote("v2", relay.OWNER, relay.OWNER, "P1", relay.MAIL_SEND_ALL)  # a later Send all never reopens
         self.assertIn("picked some", gs.vote_ok(gs.load(self.path, {})))
         self.assertIn("vote is closed", self.texts[-1])
+
+    def test_a_late_change_says_how_many_went(self):  # review #285 F6
+        self.show()
+        relay.mail_gate_ask()
+        relay.on_vote("v1", relay.OWNER, relay.OWNER, "P1", relay.MAIL_SEND_ALL)
+        with open(relay.st("mail-send/sent.log"), "w") as f:
+            f.write(json.dumps({"poll": "P1", "message": "m1"}) + "\n" + json.dumps({"poll": "P1", "outcome": "UNKNOWN"}) + "\n")
+        self.show()
+        relay.mail_gate_ask()  # P2 replaced it
+        relay.on_vote("v2", relay.OWNER, relay.OWNER, "P1", relay.MAIL_NO)
+        self.assertIn("its mails were already partly sent", self.texts[-1])
+        with open(relay.st("mail-send/sent.log"), "a") as f:
+            f.write(json.dumps({"poll": "P1", "message": "m2"}) + "\n" + json.dumps({"poll": "P1", "message": "m3"}) + "\n")
+        self.assertEqual(relay.mail_gate_done("P1"), "all sent")
 
     def test_the_coordinator_is_told_to_batch(self):
         for want in ("gmail_send.py show-batch", "send-batch <the same ids, same order>", "Pick some"):

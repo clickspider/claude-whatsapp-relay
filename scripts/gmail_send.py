@@ -231,12 +231,12 @@ def bare(t):
     return "".join(t.split())
 
 
-def save_files(msg, folder, old=None):
+def save_files(msg, folder, old=None, prefix=""):
     """review #139 P2-5 (decision 14:27): the draft's own NEW attachments, copied for the owner to get before
     the poll. A file proven to come from an earlier mail of the thread is not sent to him again (#180)."""
     out = []
     for i, part in enumerate(file_parts(msg, old)[0]):
-        name = os.path.basename(part.get_filename()).lstrip(".") or "file"
+        name = prefix + (os.path.basename(part.get_filename()).lstrip(".") or "file")  # #285 F2: "2-CV.pdf" in a batch
         path = os.path.join(folder, str(i), name)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         # review short round P2-2: a forwarded mail (message/rfc822) has no decoded payload; save the mail itself
@@ -337,19 +337,25 @@ def fresh_files_dir(state, keep):
     return os.path.join(files_dir, keep)
 
 
-def describe_batch(mails):
+def describe_batch(mails, files=False):
     """Mail 1 in full; every other mail: its own To/Subject/files lines and each text line that differs from mail 1
     (#285). Nothing is hidden: a line not listed under a mail is the same as in mail 1."""
-    out, base = [f"{len(mails)} mails to send, one vote for all:"], None
+    out, base = [f"{len(mails)} mails to send, one vote for all"
+                 + (" (a file is named after its mail: 2-CV.pdf = mail 2):" if files else ":")], None
     for k, (_, _, msg, old) in enumerate(mails, 1):
         head, _, body = describe(msg, old).partition("\n\n")
         if base is None:
             base = body.splitlines()
             out.append(f"\n{k}. {head}\n\n{body}")
             continue
-        diff = [l for l in difflib.ndiff(base, body.splitlines()) if l[:2] in ("+ ", "- ")]
+        diff, a, b = [], 0, 0  # review #285 F1: a line number on each change, so its place shows too
+        for l in difflib.ndiff(base, body.splitlines()):
+            a, b = a + (l[:2] in ("  ", "- ")), b + (l[:2] in ("  ", "+ "))
+            if l[:2] in ("+ ", "- "):
+                diff.append(f"{l[0]} {b if l[0] == '+' else a}: {l[2:]}")
         out.append(f"\n{k}. {head}\n" + ("(same text as mail 1)" if not diff else
-                   "Text different from mail 1 (+ only in this mail, - only in mail 1):\n" + "\n".join(diff)))
+                   "Text different from mail 1 (+ n: line n of this mail, - n: line n of mail 1, not in this mail):\n"
+                   + "\n".join(diff)))
     return "\n".join(out)
 
 
@@ -366,8 +372,9 @@ def batch(cmd, ids, m, here, state, tok, pending_path, log_path):
     if cmd == "show-batch":
         key = hashlib.sha256(" ".join(f"{d}:{h}" for d, h, _, _ in mails).encode()).hexdigest()
         folder = fresh_files_dir(state, key)
-        files = [f for k, (_, _, msg, old) in enumerate(mails) for f in save_files(msg, os.path.join(folder, str(k)), old)]
-        text = describe_batch(mails)
+        files = [f for k, (_, _, msg, old) in enumerate(mails, 1)
+                 for f in save_files(msg, os.path.join(folder, str(k)), old, prefix=f"{k}-")]  # review #285 F2
+        text = describe_batch(mails, bool(files))
         request(pending_path, {"kind": "batch", "drafts": [{"draft": d, "hash": h, "to": str(msg["To"] or ""),
                                                             "subject": str(msg["Subject"] or "")} for d, h, msg, _ in mails],
                                "subject": f"{len(mails)} mails", "files": files, "summary": text})
@@ -386,10 +393,16 @@ def batch(cmd, ids, m, here, state, tok, pending_path, log_path):
         if why:
             sys.exit(f"NOT SENT: {why}. Nothing was sent.")
         save(pending_path, dict(p, used=True))  # before the sends: a crash can never send twice on one vote
-    results = [send_one(tok, d, msg, p["poll"], log_path) for d, _, msg, _ in mails]
-    print("\n".join(r for _, r in results))
-    if not all(ok for ok, _ in results):
-        sys.exit(f"NOT ALL SENT: {sum(ok for ok, _ in results)} of {len(results)} sent; see OUTCOME UNKNOWN above.")
+    sent = 0
+    for d, h, msg, _ in mails:
+        # review #285 F4: the gap between check and send stays one mail long, not the whole batch
+        h2, msg = draft(tok, d)
+        ok, said = ((False, f"NOT SENT: draft {d} changed after it was shown (show it again for a new vote).")
+                    if h2 != h else send_one(tok, d, msg, p["poll"], log_path))
+        sent += ok
+        print(said, flush=True)  # review #285 F3: a kill halfway still leaves the SENT lines of what went out
+    if sent < len(mails):
+        sys.exit(f"NOT ALL SENT: {sent} of {len(mails)} sent; see the lines above.")
 
 
 def main(argv):

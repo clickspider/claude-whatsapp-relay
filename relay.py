@@ -2750,7 +2750,8 @@ def mail_gate_ask():
         mid = None
     if not mid:
         return mail_gate_failed(p, "(could not make the approval poll: nothing will be sent. Ask me to show it again.)")
-    polls({mid: {"kind": "mailgate", "chat": OWNER, "question": question, "poll_id": mid, "ok": ok}})
+    polls({mid: dict({"kind": "mailgate", "chat": OWNER, "question": question, "poll_id": mid, "ok": ok},
+                     **({"n": len(p.get("drafts") or [])} if batch else {}))})
     with mail_gate_lock():
         if load_state(MAIL_GATE).get("time") == p.get("time"):  # a newer show came meanwhile: this poll is void
             write(st(MAIL_GATE), json.dumps(dict(p, status="asked", poll=mid, asked=time.time())))
@@ -2783,7 +2784,8 @@ def mail_gate_retract(poll_id):
         p = load_state(MAIL_GATE)
         if p.get("poll") != poll_id:  # review #148 N3: say what happened to that old mail, if we know it
             done = mail_gate_done(poll_id)
-            return (f"That poll is closed: that mail was already {done}; that cannot be taken back." if done else
+            return (f"That poll is closed: {'its mails were' if done in ('all sent', 'partly sent') else 'that mail was'} already "
+                    f"{done}; that cannot be taken back." if done else
                     "That poll is closed: a newer mail replaced it. Your tap changes nothing.")
         if p.get("used"):  # review #148 N2: an attach never sends
             return ("Too late to change: the files were already being put on the draft. Nothing was sent."
@@ -2794,8 +2796,11 @@ def mail_gate_retract(poll_id):
 
 
 def mail_gate_done(poll_id):
-    """'sent' / 'given its files' when the gate logs show that poll's action went through, else ''."""
+    """'sent' / 'given its files' when the gate logs show that poll's action went through, else ''. A batch poll
+    (#285) is 'all sent' or 'partly sent' (review #285 F6: never 'sent' when only some went out)."""
+    n = polls().get(poll_id, {}).get("n", 0)
     for log, word in (("mail-send/sent.log", "sent"), ("mail-attach/attach.log", "given its files")):
+        hits = 0
         try:
             with open(st(log), encoding="utf-8") as f:
                 for line in f:
@@ -2803,10 +2808,11 @@ def mail_gate_done(poll_id):
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if r.get("poll") == poll_id and (word == "sent" and r.get("message") or r.get("outcome") == "ATTACHED"):
-                        return word
+                    hits += r.get("poll") == poll_id and bool(word == "sent" and r.get("message") or r.get("outcome") == "ATTACHED")
         except OSError:
             pass
+        if hits:
+            return word if not n else "all sent" if hits >= n else "partly sent"
     return ""
 
 
@@ -3319,7 +3325,11 @@ def on_vote(vote_id, chat, sender, poll_id, choice, resumed=False):
     choice = (choice or "").split("\n")[0].strip()
     if rec and rec.get("kind") == "mailgate" and rec.get("done") and not resumed and rec["chat"] == chat:
         if choice != rec.get("ok", MAIL_SEND):  # he changed his tap to Don't send (or took it back): that wins until used
-            return send_text(OWNER, mail_gate_retract(poll_id))
+            said = mail_gate_retract(poll_id)
+            if choice == MAIL_PICK and said == "Changed: not sent.":  # review #285 F5: ask the numbers, tell the coordinator
+                send_text(OWNER, "Changed: nothing sent yet. Write the numbers to send (for example: 1 3 4).")
+                return owner_add(vote_id, f"ANSWER to \"{rec['question']}\": {choice}", None)
+            return send_text(OWNER, said)
         return mail_gate_reopen_tried(poll_id)
     if rec and rec.get("kind") in ("contactgate", "configgate") and rec.get("done") and not resumed and rec["chat"] == chat:
         return send_text(OWNER, "That poll is closed: a new tap changes nothing. Ask me if it must change.")
@@ -5566,8 +5576,8 @@ MAIL_RULES = (
     "3 or more similar drafts ready to send at once (#285, Daniel 30 Nov 2026): never one poll each; run "
     f"'python3 -I {HERE}/scripts/gmail_send.py show-batch <id1> <id2> ...' (up to 10) instead. The relay sends "
     "the list and ONE 'Send all / Pick some / Don\'t send' poll. Only on 'Send all' run '... gmail_send.py "
-    "send-batch <the same ids, same order>'. On 'Pick some' he writes the numbers: show-batch (or show, for one) "
-    "with only those, for a new vote. "
+    "send-batch <the same ids, same order>'. On 'Pick some' he writes the numbers: show-batch (2 or more) or show "
+    "(one) with only those, for a new vote. Report each mail as the script printed it (SENT / NOT SENT). "
     "An upload is already a file leaving the dossier, so it needs its own vote, and a send after it needs a "
     "new show and a new vote. The scripts refuse without that vote or when anything changed: then show again. "
     "Say an email went out only when the script printed SENT, a file is on it only when it printed ATTACHED. "
