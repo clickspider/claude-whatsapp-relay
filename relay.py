@@ -1735,6 +1735,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
     answer, contacts = take_contacts(answer)
     answer, configs = take_contacts(answer, CONFIG_RE)
     answer, pings = take_contacts(answer, PING_RE)
+    answer, news = take_contacts(answer, NEWS_RE)
     files = re.findall(r"^\s*@@FILE\s*:?\s*(.+?)\s*$", answer, re.M)
     answer = re.sub(r"^\s*@@FILE\s*:?.*$\n?", "", answer, flags=re.M).strip()
     tail = [["ask", q, opts] for q, opts in asks] + [["file", f] for f in files]
@@ -1774,6 +1775,11 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
             ping_gate_ask(c)
         except Exception as e:
             agent_note("relay", f"@@PING failed ({c[:80]}): {e}")
+    for c in news:
+        try:
+            news_gate_ask(c)
+        except Exception as e:
+            agent_note("relay", f"@@NEWS failed ({c[:80]}): {e}")
 
 
 def send_tail(tail, track=None, start=0):
@@ -1860,7 +1866,12 @@ CONTACT_RULES = (
     "\nPING: to nudge a lead who stopped mid-intro (a lead agent has no inbox), add one line "
     "'@@PING: <the lead's agent, <template>-<number>> | <the exact text>'. Write \\n for a new line (\\n\\n for an empty "
     "line between points); max 500 characters. The owner sees the text and a 'Send / Drop' poll; only Send "
-    "sends it, once per lead, never a second time. Do not ask in text too. A thread gives you the lines.")
+    "sends it, once per lead, never a second time. Do not ask in text too. A thread gives you the lines."
+    "\nNEWS: when leads must hear a change (a moved date, no evening today), the relay sends it after the owner's vote; "
+    "the owner never sends it by hand. Add one line '@@NEWS: <lead's agent>, <lead's agent>, ... | <the exact text>' "
+    "(max 20 leads, 500 characters, \\n for a new line). The owner sees the names, the text and ONE 'Send / Drop' poll; "
+    "only Send sends the same text to each lead. A lead who needs another text gets its own @@NEWS line. "
+    "Do not ask in text too. A thread gives you the lines.")
 THREAD_RULES = (
     "\nTHREAD: you work on ONE thread (#{n}: {title}) of the owner's project. Other sessions handle "
     "the main chat and the other threads. Work until the task is done or you need the owner. Reply "
@@ -3149,6 +3160,62 @@ def ping_send(name, h):
     flag(a, "ping", "")
     send_text(jid, text)
     log_thread(a, f"AGENT (ping, sent after {CFG['owner']['name']}'s vote)", text)  # r1 N4: after the send
+
+
+NEWS_RE = re.compile(r"^\s*@@NEWS\s*:?\s*(.*)$")
+NEWS_MAX_LEADS = 20
+
+
+def news_gate_ask(line):
+    """'@@NEWS: <lead's agent>, <lead's agent>, ... | <text>' (Daniel 2 Dec 2026 15:07): a change the leads must
+    hear (a moved date, no evening today). A lead's agent has no inbox and its one @@PING may be used, so this is
+    the way. The owner sees the names and the exact text and ONE Send / Drop poll; only Send sends it, the same
+    text to each lead. No once-per-lead limit: every send is its own vote. The text and names live in the poll
+    record, so nothing else can change them before the vote."""
+    names, _, text = line.partition("|")
+    names = list(dict.fromkeys(n.strip() for n in names.split(",") if n.strip()))
+    text = text.replace("\\n", "\n").strip()
+    bad = [n for n in names if not (lambda j, a: a and a.get("lead_of") and j)(*by_name(n))]
+    err = ("no lead named" if not names else f"not a lead's own agent (<template>-<number>): {', '.join(bad)}" if bad
+           else f"more than {NEWS_MAX_LEADS} leads" if len(names) > NEWS_MAX_LEADS
+           else "no text" if not text else f"the text is over {PING_MAX} characters" if len(text) > PING_MAX
+           else "polls are off (ui.polls), so there is no vote to send it" if not CFG["ui"]["polls"] else "")
+    if err:
+        return agent_note("relay", f"@@NEWS not proposed ({line[:80]}): {err}")
+    send_text(OWNER, f"📣 News for {len(names)} lead(s): {', '.join(names)}\n\n{text}")
+    question = f"Send this news to {len(names)} lead(s)?"
+    try:
+        mid = api("poll", {"recipient": OWNER, "question": question, "options": PING_OPTIONS,
+                           "selectable_count": 1}).get("message_id")
+    except Exception:
+        mid = None
+    if not mid:
+        return send_text(OWNER, "(could not make the poll, so no news went out. Ask me again.)")
+    polls({mid: {"kind": "news", "chat": OWNER, "question": question, "agents": names, "text": text,
+                 "draft": digest(text + "\n" + ",".join(names))}})
+
+
+def news_send(rec):
+    """Send on the owner's vote: the poll's own text to the poll's own leads (checked against its hash).
+    One lead that cannot get it (gone, not a lead any more) never stops the rest; the owner hears which."""
+    text, names = rec.get("text") or "", rec.get("agents") or []
+    if not text or digest(text + "\n" + ",".join(names)) != rec.get("draft"):
+        return send_text(OWNER, "That news is not waiting any more. Nothing was sent.")
+    done, skipped = [], []
+    for n in names:
+        jid, a = by_name(n)
+        if not (a and a.get("lead_of") and jid):
+            skipped.append(n)
+            continue
+        try:
+            send_text(jid, text)
+        except Exception:
+            skipped.append(n)
+            continue
+        done.append(n)
+        log_thread(a, f"AGENT (news, sent after {CFG['owner']['name']}'s vote)", text)
+    send_text(OWNER, f"News sent to {len(done)}: {', '.join(done) or '-'}"
+              + (f". NOT sent to: {', '.join(skipped)}" if skipped else ""))
 CONFIG_APPLY, CONFIG_NO = "Apply", "Don't apply"
 AGENT_HEAD_RE = re.compile(r"^\s*\[\[\s*agent\s*\]\]\s*(#.*)?$")
 
@@ -3413,6 +3480,12 @@ def vote_job(vote_id, chat, sender, rec, choice, name, jid, a):
         if msg:
             send_text(OWNER, msg)
         return owner_add(vote_id, f"ANSWER to \"{rec['question']}\": {choice}. Relay: {msg or 'changed'}", None)
+    if rec["kind"] == "news":  # on_vote checked: our poll, in the owner chat, acts once
+        if choice == "Send":
+            vote_send(vote_id, lambda: news_send(rec))
+        else:
+            send_text(OWNER, "Dropped. No news went out.")
+        return owner_add(vote_id, f"ANSWER to \"{rec['question']}\": {choice}", None)
     if rec["kind"] == "ping":  # #242: on_vote checked: our poll, in the owner chat, acts once
         text = flag(a, "ping")
         if not text or digest(text) != rec["draft"]:
