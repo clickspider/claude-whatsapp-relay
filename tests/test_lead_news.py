@@ -182,6 +182,23 @@ class LeadNews(unittest.TestCase):
         self.assertEqual(self.to(J1), ["hey"])
         self.assertIn("That poll is closed", self.sent[-1][1])
 
+    def test_a_stopped_vote_sends_nothing(self):  # review r2 N5a: the real vote_send honours /stop
+        self.propose(f"{self.l1['name']} | hey")
+        relay._stopped_votes.add("v9")
+        try:
+            with self.patch(vote_send=relay.vote_send, mark_sending=lambda *x: None):
+                relay.vote_job("v9", "own@s", "own@s", self.polls["P1"], "Send", "", None, None)
+        finally:
+            relay._stopped_votes.discard("v9")
+        self.assertEqual(self.to(J1), [])
+
+    def test_a_lead_without_a_chat_since_is_skipped(self):  # review r2 N5b
+        self.propose(f"{self.l1['name']}, {self.l2['name']} | hey")
+        self.l1["jid"] = ""
+        self.vote()
+        self.assertEqual((self.to(J1), self.to(J2)), ([], ["hey"]))
+        self.assertIn(f"NOT sent to: {self.l1['name']}", self.sent[-1][1])
+
 
 if __name__ == "__main__":
     unittest.main()
