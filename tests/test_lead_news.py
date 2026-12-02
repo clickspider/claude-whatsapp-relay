@@ -1,6 +1,6 @@
 """Daniel 2 Dec 2026 15:07: '@@NEWS: <lead's agent>, ... | <text>' tells leads a change (no evening today).
 One owner Send vote sends the same text to each lead; no once-per-lead limit; Drop sends nothing."""
-import os, sys, tempfile, unittest
+import os, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import relay  # noqa: E402
@@ -103,6 +103,84 @@ class LeadNews(unittest.TestCase):
         self.assertEqual(got, [f"{self.l1['name']}, {self.l2['name']} | hey"])
         self.assertEqual(out, ["done"])
         self.assertIn("'@@NEWS: <lead's agent>, <lead's agent>, ... | <the exact text>'", relay.CONTACT_RULES)
+
+    def test_cap_polls_off_and_poll_failure_make_no_send(self):
+        hob = next(a for a in self.cfg["agents"] if a["name"] == "hob")
+        many = [relay.lead_agent(hob, f"3160000{i:04d}@s.whatsapp.net", f"3160000{i:04d}") for i in range(21)]
+        self.cfg["agents"] += many
+        self.propose(",".join(a["name"] for a in many) + " | hey")
+        self.assertIn("more than 20 leads", self.notes[-1])
+        self.cfg["ui"]["polls"] = False
+        self.propose(f"{self.l1['name']} | hey")
+        self.assertIn("polls are off", self.notes[-1])
+        self.cfg["ui"]["polls"] = True
+        self.propose(f"{self.l1['name']} | hey", api=lambda path, body: {})
+        self.assertIn("could not make the poll", self.sent[-1][1])
+        self.assertEqual((self.polls, self.to(J1)), ({}, []))
+
+    def test_a_send_error_is_unknown_not_not_sent(self):  # review N2
+        self.propose(f"{self.l1['name']}, {self.l2['name']} | hey")
+        def flaky(c, t, **k):
+            if c == J1:
+                raise TimeoutError("bridge")
+            self.sent.append((c, t))
+        with self.patch(send_text=flaky):
+            relay.vote_job("v1", "own@s", "own@s", self.polls["P1"], "Send", "", None, None)
+        self.assertEqual(self.to(J2), ["hey"])
+        self.assertIn(f"Unknown, maybe sent (do not send again): {self.l1['name']}", self.sent[-1][1])
+        self.assertNotIn("NOT sent", self.sent[-1][1])
+
+    def test_a_second_send_of_the_same_poll_never_goes_out(self):  # review N1, the guard itself
+        self.propose(f"{self.l1['name']} | hey")
+        self.vote()
+        with self.patch():
+            relay.news_send(self.polls["P1"])
+        self.assertEqual(self.to(J1), ["hey"])
+        self.assertIn("went out already", self.sent[-1][1])
+
+    def real(self, **kw):  # review N1 repro: the real on_vote, polls and inflight
+        base = dict(CFG=self.cfg, OWNER="own@s",
+                    send_text=lambda c, t, **k: self.sent.append((c, t)),
+                    agent_note=lambda n, t, dry=False: self.notes.append(t),
+                    api=lambda path, body: {"message_id": "P1"},
+                    log_thread=lambda a, who, text, *x, **k: None,
+                    owner_add=lambda mid, content, media: (relay._claimed.add(mid), self.added.append(content)),
+                    main_log=lambda *a, **k: None, digest_soon=lambda: None)
+        return Patch(**(base | kw))
+
+    def test_limit_park_never_replays_the_news(self):
+        with self.real():
+            relay.news_gate_ask(f"{self.l1['name']}, {self.l2['name']} | no evening today")
+            relay.on_vote("V1", "own@s", "own@s", "P1", "Send")
+            self.assertEqual((self.to(J1), self.to(J2)), (["no evening today"],) * 2)
+
+            def coord():  # the coordinator's ANSWER turn hits the usage limit
+                raise relay.ClaudeLimit("21:50", at=time.time() - 10)
+            try:
+                relay.limit_guard(["V1"], coord)
+            except relay.ClaudeLimit:
+                pass
+            relay.resume_parked(now=time.time() + 10_000)
+        self.assertEqual((len(self.to(J1)), len(self.to(J2))), (1, 1))
+
+    def test_restart_after_send_does_not_replay(self):
+        with self.real():
+            relay.news_gate_ask(f"{self.l1['name']} | hey")
+            relay.on_vote("V2", "own@s", "own@s", "P1", "Send")
+            old = dict(relay._inflight)
+            relay._inflight.clear()
+            relay._claimed.clear()
+            relay.write(relay.st("inflight.json"), relay.json.dumps(old))
+            relay.resume_jobs()
+        self.assertEqual(len(self.to(J1)), 1)
+
+    def test_a_changed_tap_after_send_hears_the_poll_is_closed(self):  # review N6
+        with self.real():
+            relay.news_gate_ask(f"{self.l1['name']} | hey")
+            relay.on_vote("V3", "own@s", "own@s", "P1", "Send")
+            relay.on_vote("V4", "own@s", "own@s", "P1", "Drop")
+        self.assertEqual(self.to(J1), ["hey"])
+        self.assertIn("That poll is closed", self.sent[-1][1])
 
 
 if __name__ == "__main__":

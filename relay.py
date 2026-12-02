@@ -3171,7 +3171,7 @@ def news_gate_ask(line):
     hear (a moved date, no evening today). A lead's agent has no inbox and its one @@PING may be used, so this is
     the way. The owner sees the names and the exact text and ONE Send / Drop poll; only Send sends it, the same
     text to each lead. No once-per-lead limit: every send is its own vote. The text and names live in the poll
-    record, so nothing else can change them before the vote."""
+    record; its digest catches an accidental edit only (unkeyed, review N4)."""
     names, _, text = line.partition("|")
     names = list(dict.fromkeys(n.strip() for n in names.split(",") if n.strip()))
     text = text.replace("\\n", "\n").strip()
@@ -3191,17 +3191,24 @@ def news_gate_ask(line):
         mid = None
     if not mid:
         return send_text(OWNER, "(could not make the poll, so no news went out. Ask me again.)")
-    polls({mid: {"kind": "news", "chat": OWNER, "question": question, "agents": names, "text": text,
+    polls({mid: {"kind": "news", "chat": OWNER, "question": question, "agents": names, "text": text, "poll_id": mid,
                  "draft": digest(text + "\n" + ",".join(names))}})
 
 
 def news_send(rec):
     """Send on the owner's vote: the poll's own text to the poll's own leads (checked against its hash).
-    One lead that cannot get it (gone, not a lead any more) never stops the rest; the owner hears which."""
-    text, names = rec.get("text") or "", rec.get("agents") or []
-    if not text or digest(text + "\n" + ",".join(names)) != rec.get("draft"):
+    One lead that cannot get it (gone, not a lead any more) never stops the rest; the owner hears which.
+    'sent' goes on the poll record BEFORE the first send, like 'pinged' (review N1): a usage-limit park and
+    resume_parked replays the vote, and must never send the news a second time.
+    ponytail: runs inline on the poll loop; 20 leads x a hung bridge can block routing, move it to vote_queue
+    if that ever happens (review N3)."""
+    text, names, pid = rec.get("text") or "", rec.get("agents") or [], rec.get("poll_id")
+    if not text or not pid or digest(text + "\n" + ",".join(names)) != rec.get("draft"):
         return send_text(OWNER, "That news is not waiting any more. Nothing was sent.")
-    done, skipped = [], []
+    if (polls().get(pid) or {}).get("sent"):
+        return send_text(OWNER, "That news went out already. It was not sent again.")
+    polls({pid: dict(polls().get(pid) or rec, sent=True)})
+    done, skipped, unsure = [], [], []
     for n in names:
         jid, a = by_name(n)
         if not (a and a.get("lead_of") and jid):
@@ -3209,13 +3216,14 @@ def news_send(rec):
             continue
         try:
             send_text(jid, text)
-        except Exception:
-            skipped.append(n)
+        except Exception:  # review N2: the bridge may have taken it, so never "NOT sent" (a re-send doubles it)
+            unsure.append(n)
             continue
         done.append(n)
         log_thread(a, f"AGENT (news, sent after {CFG['owner']['name']}'s vote)", text)
     send_text(OWNER, f"News sent to {len(done)}: {', '.join(done) or '-'}"
-              + (f". NOT sent to: {', '.join(skipped)}" if skipped else ""))
+              + (f". NOT sent to: {', '.join(skipped)}" if skipped else "")
+              + (f". Unknown, maybe sent (do not send again): {', '.join(unsure)}" if unsure else ""))
 CONFIG_APPLY, CONFIG_NO = "Apply", "Don't apply"
 AGENT_HEAD_RE = re.compile(r"^\s*\[\[\s*agent\s*\]\]\s*(#.*)?$")
 
@@ -3398,7 +3406,7 @@ def on_vote(vote_id, chat, sender, poll_id, choice, resumed=False):
                 return owner_add(vote_id, f"ANSWER to \"{rec['question']}\": {choice}", None)
             return send_text(OWNER, said)
         return mail_gate_reopen_tried(poll_id)
-    if rec and rec.get("kind") in ("contactgate", "configgate") and rec.get("done") and not resumed and rec["chat"] == chat:
+    if rec and rec.get("kind") in ("contactgate", "configgate", "news") and rec.get("done") and not resumed and rec["chat"] == chat:
         return send_text(OWNER, "That poll is closed: a new tap changes nothing. Ask me if it must change.")
     if not rec or rec.get("done") and not resumed or rec["chat"] != chat or choice in ("", "(none)"):
         return
