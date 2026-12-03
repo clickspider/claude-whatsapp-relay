@@ -63,6 +63,44 @@ class SendGate(unittest.TestCase):
         gs.save(os.path.join(self.tmp, "mail-send", "pending.json"),
                 dict(self.slot(), vote={"poll": poll, "choice": choice, "time": time.time() + later}))
 
+    def sent_log(self, *rows):
+        os.makedirs(os.path.join(self.tmp, "mail-send"), exist_ok=True)
+        with open(os.path.join(self.tmp, "mail-send", "sent.log"), "w") as f:
+            f.write("".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
+
+    def test_a_show_says_when_this_address_last_got_a_mail(self):  # #297: a reminder repeated a mail of 23 Nov
+        self.sent_log({"time": "2026-11-19 15:37:57", "to": "vendor@example.nl", "subject": "first", "message": "m1"},
+                      {"time": "2026-11-23 20:29:35", "to": "Joyce <VENDOR@example.nl>, x@y.nl", "subject": "RE:  second\nline", "message": "m2"},
+                      {"time": "2026-11-25 09:00:00", "to": "other@example.nl", "subject": "someone else", "message": "m3"},
+                      "not json", "[1]")
+        out = self.run_cmd("show")
+        line = "Last sent to vendor@example.nl: 2026-11-23 20:29, subject 'RE: second line' (2 sent to this address so far)"
+        self.assertIn("Subject: Re: question\n" + line + "\n\nHi, one question", out)  # under the headers, before the text
+        self.assertIn(line, self.slot()["summary"])  # the owner reads it with the poll
+        self.assertNotIn("partner@example.nl:", out)  # the Cc of this mail gets no line
+        self.assertNotIn("someone else", out)
+
+    def test_an_unknown_outcome_shows_as_maybe_sent(self):  # review #297 F1: a retry after it is how a mail goes twice
+        self.sent_log({"time": "2026-11-24 09:00:00", "to": "vendor@example.nl", "subject": "invoice", "outcome": "UNKNOWN: timed out"})
+        self.assertIn("Last sent to vendor@example.nl: 2026-11-24 09:00, subject 'invoice' (1 sent to this address so far) "
+                      "(outcome unknown: it may have gone out, check Sent in Gmail)", self.run_cmd("show"))
+
+    def test_an_earlier_cc_counts_as_sent_to_this_address(self):  # review #297 F2
+        self.sent_log({"time": "2026-11-20 10:00:00", "to": "a@x.nl", "cc": "Vendor@example.nl", "subject": "invoice", "message": "m1"})
+        self.assertIn("Last sent to vendor@example.nl: 2026-11-20 10:00, subject 'invoice'", self.run_cmd("show"))
+
+    def test_a_torn_log_line_never_stops_a_show(self):  # review #297 F3: half a Hebrew letter at the end of the log
+        os.makedirs(os.path.join(self.tmp, "mail-send"), exist_ok=True)
+        with open(os.path.join(self.tmp, "mail-send", "sent.log"), "wb") as f:
+            f.write(json.dumps({"time": "2026-11-20 10:00:00", "to": "vendor@example.nl", "subject": "ok", "message": "m1"}).encode()
+                    + b"\n" + '{"subject": "\u05e9'.encode("utf-8")[:-1])
+        self.assertIn("Last sent to vendor@example.nl: 2026-11-20 10:00, subject 'ok'", self.run_cmd("show"))
+
+    def test_a_show_says_when_nothing_went_to_this_address_yet(self):  # #297, also with no sent.log at all
+        out = self.run_cmd("show")
+        self.assertIn("Last sent to vendor@example.nl: nothing from this gate yet", out)
+        self.assertIn("nothing from this gate yet", self.slot()["summary"])
+
     def test_google_redirect_links_are_refused(self):
         """#264: the claude.ai connector writes links as google.com/url redirects; show and send refuse them."""
         self.body = "see https://www.google.com/url?q=https://houseofbuilders.nl&source=gmail&ust=1&sa=E"

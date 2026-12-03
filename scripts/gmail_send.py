@@ -16,6 +16,8 @@ send: sends it (Gmail drafts.send) only when the slot is this draft, the draft i
       version, the vote on the slot's own poll is "Send", the show is at most OK_HOURS old, and that vote did
       not already do its action (one vote = one action). A newer show of either gate replaces the slot, so an
       old vote never counts. Every send gets one line in <state_dir>/mail-send/sent.log.
+      show and show-batch also print, under the headers, one "Last sent to <address>" line per To address: the
+      newest mail this gate already sent there (Daniel 3 Dec 2026, #297: a reminder repeated a mail of 23 Nov).
       The owner sees only what THIS mail adds (Daniel 9 Nov 2026 17:15, #180): the new text and the new files.
       The quoted earlier mails and the files that came with them get one line each, and only when the mail
       watch's read-only token proves them old (every quoted line is in an earlier mail of the thread, every
@@ -187,6 +189,45 @@ def describe(msg, old=None):
     return "\n".join(lines) + "\n\n" + text.strip() + (f"\n\n{quoted}" if quoted else "")
 
 
+def last_sent(log_path, msg):
+    """One line per To address of this mail: the newest mail this gate already sent to it, and how many (#297,
+    Daniel 3 Dec 2026: a reminder draft repeated a mail of 23 Nov). The owner and Claude read it before the vote.
+    An earlier mail counts when the address was in its To or Cc. A send with an UNKNOWN outcome counts too and
+    the line says so: it may have gone out, and a retry after it is how a mail goes twice (review #297 F1).
+    Not seen here: a mail sent by hand in Gmail and an earlier Bcc (sent.log has no Bcc); the "nothing yet"
+    line says the first. The Cc of THIS mail gets no line: the partner is on every mail."""
+    rows = []
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:  # review #297 F3: a torn line never stops a show
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and (r.get("message") or r.get("outcome")):
+                    rows.append(r)
+    except OSError:
+        pass
+    out = []
+    for addr in dict.fromkeys(a.lower() for _, a in email.utils.getaddresses([str(msg["To"] or "")]) if a):
+        hits = [r for r in rows if addr in {a.lower() for _, a in email.utils.getaddresses(
+            [str(r.get("to") or ""), str(r.get("cc") or "")])}]  # review #297 F2: an earlier Cc counts
+        if hits:
+            last = hits[-1]
+            subject = " ".join(str(last.get("subject") or "").split())[:120]
+            out.append(f"Last sent to {addr}: {str(last.get('time') or '?')[:16]}, subject '{subject}' "
+                       f"({len(hits)} sent to this address so far)"
+                       + ("" if last.get("message") else " (outcome unknown: it may have gone out, check Sent in Gmail)"))
+        else:
+            out.append(f"Last sent to {addr}: nothing from this gate yet (a mail sent by hand in Gmail is not counted)")
+    return out
+
+
+def with_last(head, msg, log_path):
+    """The header lines of a show plus the last_sent lines (no log path = unchanged)."""
+    return "\n".join([head, *last_sent(log_path, msg)]) if log_path else head
+
+
 # #264 (25 Nov 2026): the claude.ai Gmail connector stores every link as a google.com/url?q=<link>&source=gmail
 # &ust=...&sa=E redirect, in the text AND the html part. GOOGLE_URL finds any such link (show refuses);
 # REDIRECT is the exact connector form that unwrap() turns back into the real link.
@@ -337,13 +378,15 @@ def fresh_files_dir(state, keep):
     return os.path.join(files_dir, keep)
 
 
-def describe_batch(mails, files=False):
+def describe_batch(mails, files=False, log_path=None):
     """Mail 1 in full; every other mail: its own To/Subject/files lines and each text line that differs from mail 1
-    (#285). Nothing is hidden: a line not listed under a mail is the same as in mail 1."""
+    (#285). Nothing is hidden: a line not listed under a mail is the same as in mail 1. log_path: each mail's
+    header also gets its last_sent lines (#297)."""
     out, base = [f"{len(mails)} mails to send, one vote for all"
                  + (" (a file is named after its mail: 2-CV.pdf = mail 2):" if files else ":")], None
     for k, (_, _, msg, old) in enumerate(mails, 1):
         head, _, body = describe(msg, old).partition("\n\n")
+        head = with_last(head, msg, log_path)
         if base is None:
             base = body.splitlines()
             out.append(f"\n{k}. {head}\n\n{body}")
@@ -374,7 +417,7 @@ def batch(cmd, ids, m, here, state, tok, pending_path, log_path):
         folder = fresh_files_dir(state, key)
         files = [f for k, (_, _, msg, old) in enumerate(mails, 1)
                  for f in save_files(msg, os.path.join(folder, str(k)), old, prefix=f"{k}-")]  # review #285 F2
-        text = describe_batch(mails, bool(files))
+        text = describe_batch(mails, bool(files), log_path)
         request(pending_path, {"kind": "batch", "drafts": [{"draft": d, "hash": h, "to": str(msg["To"] or ""),
                                                             "subject": str(msg["Subject"] or "")} for d, h, msg, _ in mails],
                                "subject": f"{len(mails)} mails", "files": files, "summary": text})
@@ -433,7 +476,8 @@ def main(argv):
                  f"gmail_draft.py unwrap {did}, then show again. Nothing changed.")
     if cmd == "show":
         old = thread_old(m, here, tid, msg)
-        text = describe(msg, old)
+        head, sep, body = describe(msg, old).partition("\n\n")
+        text = with_last(head, msg, log_path) + sep + body
         files = save_files(msg, fresh_files_dir(state, h), old)
         request(pending_path, {"kind": "send", "draft": did, "hash": h, "subject": str(msg["Subject"] or ""),
                                "files": files, "summary": "Mail to send:\n" + text})

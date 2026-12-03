@@ -57,6 +57,15 @@ class Batch(unittest.TestCase):
     def slot(self):
         return gs.load(os.path.join(self.tmp, "mail-send", "pending.json"), {})
 
+    def test_each_mail_of_a_batch_gets_its_last_sent_line(self):  # #297
+        os.makedirs(os.path.join(self.tmp, "mail-send"), exist_ok=True)
+        with open(os.path.join(self.tmp, "mail-send", "sent.log"), "w") as f:
+            f.write(json.dumps({"time": "2026-11-30 22:40:01", "to": "b@two.io", "subject": "hello two", "message": "m9"}) + "\n")
+        out = self.run_cmd("show-batch")
+        self.assertIn("Last sent to a@one.io: nothing from this gate yet", out)
+        self.assertIn("Last sent to b@two.io: 2026-11-30 22:40, subject 'hello two' (1 sent to this address so far)", out)
+        self.assertIn("Last sent to b@two.io", self.slot()["summary"])
+
     def asked_and_voted(self, choice, poll="P1"):
         gs.save(os.path.join(self.tmp, "mail-send", "pending.json"),
                 dict(self.slot(), status="asked", poll=poll, asked=time.time(),
