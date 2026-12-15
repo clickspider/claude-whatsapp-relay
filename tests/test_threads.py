@@ -55,6 +55,37 @@ class ThreadTests(unittest.TestCase):
         rest, notes = relay.take_thread_markers("@@THREAD: rent | find a flat\nOpened a thread.")
         self.assertEqual((rest, notes), ("Opened a thread.", [("new", "rent", "find a flat")]))
 
+    def test_loose_markers(self):
+        # #368, 15 Dec 2026: a list right under a one-line note leaked to the owner
+        moved = []
+        rest, notes = relay.take_thread_markers(
+            "@@TO #336: Two asks (15:46). With the dot.\n1) SPONSORS a\n2) GEO b\n\nMy pick: x", moved)
+        self.assertEqual((rest, notes), ("My pick: x", [("to", "336", "Two asks (15:46). With the dot.\n1) SPONSORS a\n2) GEO b")]))
+        self.assertEqual(moved, [(0, 2)])
+        moved = []  # Hebrew note + Hebrew list + Hebrew owner text after: joins too; a ':' line joins like a list
+        rest, notes = relay.take_thread_markers("תן לי רגע.\n@@THREAD: דירה | למצוא דירה\nהמשימה:\nלבדוק מחירים\n\nפתחתי.", moved)
+        self.assertEqual((rest, notes, moved), ("תן לי רגע.\n\nפתחתי.", [("new", "דירה", "למצוא דירה\nהמשימה:\nלבדוק מחירים")], [(0, 2)]))
+        stays = ["@@TO #336: Yes, that note was real.\n1. ההשוואה מוכנה\n2. HoB: יש אב-טיפוס",  # 11 Dec: other script
+                 "@@TO #3: done.\n1. a\n2. b",  # nothing for the owner after the block
+                 "@@TO #3: done.\nLogged it.\n\nMore.",  # not a list, no ':'
+                 "@@TO #3: done.\n@@FILE: /x\n1. a\n\nMore."]  # an @@ line first
+        for t in stays:
+            moved = []
+            rest, notes = relay.take_thread_markers(t, moved)
+            self.assertEqual((len(notes), notes[0][2] in ("Yes, that note was real.", "done."), moved), (1, True, []), t)
+        moved = []  # a ':' note stays a normal note: no "moved" line
+        relay.take_thread_markers("@@TO #3: fix this:\n1. a\n\nDone.", moved)
+        self.assertEqual(moved, [])
+
+    def test_loose_marker_owner_line(self):
+        with mock.patch.object(relay, "thread_dispatch", return_value="Sent to #336"), \
+                mock.patch.object(relay, "main_log"), mock.patch.object(relay, "mark_sending"):
+            relay.coordinator_send("@@TO #336: Two asks.\n1) SPONSORS a\n2) GEO b\n\nMy pick: x", "hi")
+            relay.coordinator_send("@@THREAD: rent | find a flat.\n- check prices\n\nOpened.", "hi")
+            relay.coordinator_send("@@TO #336: fix this:\n1) a\n\nDone.", "hi")
+        self.assertEqual(self.sent, ["My pick: x\n(2 lines went to #336)",
+                                     "Opened.\n(1 line went to the new thread 'rent')", "Done."])
+
     def test_start_run_followup_close(self):
         self.assertEqual(relay.thread_dispatch(("new", "flat move", "find movers"), "help me move"),
                          "Started #1: flat move")

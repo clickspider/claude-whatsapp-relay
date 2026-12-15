@@ -1748,12 +1748,15 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
         if mid:  # the notes below answer the draft as a WhatsApp reply
             quote = (mid, OWNER if OWN[0] else own_jid(), d)
     if CFG["threads"]["enabled"]:
-        answer, notes = take_thread_markers(answer)
+        moved = []
+        answer, notes = take_thread_markers(answer, moved)
         main_log(CFG["owner"]["name"].upper(), text)
         answer = take_decisions("coordinator", answer)
         main_log("COORDINATOR", answer)
         acks = [thread_dispatch(t, text) for t in notes]  # the owner sees only problems, not "Sent to #n"
-        answer = "\n".join([answer] + [x for x in acks if x.startswith("(")]).strip()
+        answer = "\n".join([answer] + [x for x in acks if x.startswith("(")] + [  # #368: never a silent move
+            f"({k} line{'s' * (k > 1)} went to " + (f"#{notes[i][1]})" if notes[i][0] == "to" else f"the new thread '{notes[i][1]}')")
+            for i, k in moved if k]).strip()
     if answer:
         send_voice(OWNER, answer) if voice else send_text(OWNER, answer, quote=quote)
     if track == "digest":
@@ -1834,7 +1837,8 @@ COORDINATOR_RULES = (
     "'@@THREAD: <short title> | <brief: what to do, defaults you picked>' and write at most one line "
     "about it. The owner's message goes to the thread with your brief. For a message about an open "
     "thread, add '@@TO #<n>: <note>' instead. Each marker is one line; only a marker that ends in ':' "
-    "goes on until the next blank line. Open threads are listed at the top of the message, "
+    "goes on until the next blank line. A note of more than one line ends its first line with ':'; "
+    "leave a blank line after every marker or note. Open threads are listed at the top of the message, "
     "with THREAD NEWS: what the threads reported and what the owner told them since your last turn. "
     "Treat it as current; never contradict a thread without saying why. "
     "Give every thread one short topic word: add ' | topic=<word>' to the brief and reuse the "
@@ -1939,26 +1943,56 @@ def thread_list(closed=False):
                      for k, t in threads_db().items() if closed or t["state"] != "closed")
 
 
-def take_thread_markers(text):
-    """'@@THREAD: title | brief' and '@@TO #n: note' lines -> (rest, [(kind, a, b)])."""
-    keep, out, in_note = [], [], False
-    for line in (text or "").splitlines():
+HEB_RE = re.compile(r"[\u0590-\u05FF]")
+LIST_ITEM_RE = re.compile(r"\s*(\d+[.)]|[-\u2022*])\s")
+
+
+def loose_join(note, after):
+    """#368 (15 Dec 2026): note lines right under a one-line marker (no ':') leaked to the owner; on 6 Nov
+    the owner's line under one was swallowed. They join the note only when the first one is a list item or
+    ends in ':', is in the note's script (owner text is Hebrew, notes mostly not), and the owner still gets
+    text after the block. Scored 7/7 leaks, 0/13 owner texts on the 15 Nov-15 Dec cases.
+    ponytail: a Hebrew note with a Hebrew owner list right under it is still swallowed; the owner then
+    sees '(N lines went to ...)', so it is never silent."""
+    nxt = after[0] if after else ""
+    if not nxt.strip() or nxt.lstrip().startswith("@@") or bool(HEB_RE.search(note)) != bool(HEB_RE.search(nxt)):
+        return False
+    if not (LIST_ITEM_RE.match(nxt) or nxt.rstrip().endswith(":")):
+        return False
+    end = next((k for k, x in enumerate(after) if not x.strip() or x.lstrip().startswith("@@")), len(after))
+    return any(x.strip() and not x.lstrip().startswith("@@") for x in after[end:])
+
+
+def take_thread_markers(text, moved=None):
+    """'@@THREAD: title | brief' and '@@TO #n: note' lines -> (rest, [(kind, a, b)]).
+    moved: a list that gets (note index, lines) for each loose note that took the lines under it (#368)."""
+    keep, out, in_note, loose = [], [], False, False
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
         m = THREAD_MARK_RE.match(line)
         if in_note and not m and line.strip() and not line.lstrip().startswith("@@"):
             kind, a, b = out[-1]  # a note that ends in ':' runs on until the first blank line
             out[-1] = (kind, a, f"{b}\n{line.rstrip()}")
+            if loose and moved is not None:
+                moved[-1] = (moved[-1][0], moved[-1][1] + 1)
             continue
-        in_note = False
+        in_note = loose = False
         if m and m.group(1) == "THREAD" and m.group(2).strip():
             title, _, brief = m.group(2).partition("|")
             out.append(("new", title.strip()[:60], brief.strip()))
             in_note = line.rstrip().endswith(":")  # else one line: the owner's text right after it stays his
+            loose = not in_note and loose_join(brief, lines[i + 1:])
         elif m and m.group(1) == "TO" and re.match(r"#?(\d+)\s*:?\s*(.*)$", m.group(2), re.S):
             n, note = re.match(r"#?(\d+)\s*:?\s*(.*)$", m.group(2), re.S).groups()
             out.append(("to", n, note.strip()))
             in_note = line.rstrip().endswith(":")
+            loose = not in_note and loose_join(note, lines[i + 1:])
         else:
             keep.append(line)
+        if loose:
+            in_note = True
+            if moved is not None:
+                moved.append((len(out) - 1, 0))
     return "\n".join(keep).strip(), out
 
 
