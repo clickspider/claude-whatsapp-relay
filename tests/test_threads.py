@@ -68,11 +68,20 @@ class ThreadTests(unittest.TestCase):
         stays = ["@@TO #336: Yes, that note was real.\n1. ההשוואה מוכנה\n2. HoB: יש אב-טיפוס",  # 11 Dec: other script
                  "@@TO #3: done.\n1. a\n2. b",  # nothing for the owner after the block
                  "@@TO #3: done.\nLogged it.\n\nMore.",  # not a list, no ':'
-                 "@@TO #3: done.\n@@FILE: /x\n1. a\n\nMore."]  # an @@ line first
+                 "@@TO #3: done.\n1. ההשוואה מוכנה\n\nתודה."]  # other script, owner text after (review M1)
         for t in stays:
             moved = []
             rest, notes = relay.take_thread_markers(t, moved)
             self.assertEqual((len(notes), notes[0][2] in ("Yes, that note was real.", "done."), moved), (1, True, []), t)
+        for item in ("\u2022 a", "* a", "\u200f1. a"):  # bullets, and an RTL mark before "1." (review F5)
+            moved = []
+            self.assertEqual(relay.take_thread_markers(f"@@TO #3: done.\n{item}\n\nMore.", moved)[0], "More.", item)
+        moved = []  # 2 notes, the second one loose: the index points at it (review M17)
+        rest, notes = relay.take_thread_markers("@@TO #1: a\n\n@@TO #2: b.\n- c\n\nMore.", moved)
+        self.assertEqual((rest, moved, notes[1][2]), ("More.", [(1, 1)], "b.\n- c"))
+        moved = []  # a draft ends the note above it: the owner line after @@END stays his (review F2)
+        rest, notes = relay.take_thread_markers(relay.take_drafts("@@TO #3: x.\n1. a\n\n@@DRAFT\nhi\n@@END\nMy pick.\n\nThanks.")[0], moved)
+        self.assertEqual((notes[0][2], "My pick." in rest), ("x.\n1. a", True))
         moved = []  # a ':' note stays a normal note: no "moved" line
         relay.take_thread_markers("@@TO #3: fix this:\n1. a\n\nDone.", moved)
         self.assertEqual(moved, [])
@@ -85,6 +94,11 @@ class ThreadTests(unittest.TestCase):
             relay.coordinator_send("@@TO #336: fix this:\n1) a\n\nDone.", "hi")
         self.assertEqual(self.sent, ["My pick: x\n(2 lines went to #336)",
                                      "Opened.\n(1 line went to the new thread 'rent')", "Done."])
+        self.sent.clear()  # no such thread: the lines come back to the owner, no false notice (review F1)
+        with mock.patch.object(relay, "thread_dispatch", return_value="(No thread #99.)"), \
+                mock.patch.object(relay, "main_log"), mock.patch.object(relay, "mark_sending"):
+            relay.coordinator_send("@@TO #99: Two asks.\n1) SPONSORS a\n2) GEO b\n\nMy pick: x", "hi")
+        self.assertEqual(self.sent, ["My pick: x\n(No thread #99.)\n1) SPONSORS a\n2) GEO b"])
 
     def test_start_run_followup_close(self):
         self.assertEqual(relay.thread_dispatch(("new", "flat move", "find movers"), "help me move"),

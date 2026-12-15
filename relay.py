@@ -1644,7 +1644,7 @@ DRAFT_RE = re.compile(r"^\s*@@DRAFT\s*:?[ \t]*\n(.*?)\n\s*@@END\s*$\n?", re.M | 
 def take_drafts(answer):
     """'@@DRAFT' ... '@@END' blocks -> (rest, [draft texts]). Each draft goes out alone, copy-ready."""
     drafts = [d.strip() for d in DRAFT_RE.findall(answer) if d.strip()]
-    return DRAFT_RE.sub("", answer).strip(), drafts
+    return DRAFT_RE.sub("\n", answer).strip(), drafts  # "\n": a draft ends a note above it (#368 review F2)
 
 
 def own_jid():
@@ -1755,7 +1755,8 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
         main_log("COORDINATOR", answer)
         acks = [thread_dispatch(t, text) for t in notes]  # the owner sees only problems, not "Sent to #n"
         answer = "\n".join([answer] + [x for x in acks if x.startswith("(")] + [  # #368: never a silent move
-            f"({k} line{'s' * (k > 1)} went to " + (f"#{notes[i][1]})" if notes[i][0] == "to" else f"the new thread '{notes[i][1]}')")
+            "\n".join(notes[i][2].splitlines()[-k:]) if acks[i].startswith("(")  # not delivered: the owner keeps them
+            else f"({k} line{'s' * (k > 1)} went to " + (f"#{notes[i][1]})" if notes[i][0] == "to" else f"the new thread '{notes[i][1]}')")
             for i, k in moved if k]).strip()
     if answer:
         send_voice(OWNER, answer) if voice else send_text(OWNER, answer, quote=quote)
@@ -1944,7 +1945,7 @@ def thread_list(closed=False):
 
 
 HEB_RE = re.compile(r"[\u0590-\u05FF]")
-LIST_ITEM_RE = re.compile(r"\s*(\d+[.)]|[-\u2022*])\s")
+LIST_ITEM_RE = re.compile(r"[\s\u200e\u200f\u202a-\u202e]*(\d+[.)]|[-\u2022*])\s")  # RTL marks before "1."
 
 
 def loose_join(note, after):
