@@ -99,6 +99,11 @@ class ThreadTests(unittest.TestCase):
                 mock.patch.object(relay, "main_log"), mock.patch.object(relay, "mark_sending"):
             relay.coordinator_send("@@TO #99: Two asks.\n1) SPONSORS a\n2) GEO b\n\nMy pick: x", "hi")
         self.assertEqual(self.sent, ["My pick: x\n(No thread #99.)\n1) SPONSORS a\n2) GEO b"])
+        self.sent.clear()  # 2 notes, the second joins: the notice names #2 (review M17)
+        with mock.patch.object(relay, "thread_dispatch", return_value="Sent"), \
+                mock.patch.object(relay, "main_log"), mock.patch.object(relay, "mark_sending"):
+            relay.coordinator_send("@@TO #1: a\n\n@@TO #2: b.\n- c\n\nMore.", "hi")
+        self.assertEqual(self.sent, ["More.\n(1 line went to #2)"])
 
     def test_start_run_followup_close(self):
         self.assertEqual(relay.thread_dispatch(("new", "flat move", "find movers"), "help me move"),
