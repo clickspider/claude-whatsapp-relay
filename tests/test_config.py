@@ -239,16 +239,26 @@ class QuoteTrigger(unittest.TestCase):
         import sqlite3
         with tempfile.TemporaryDirectory() as tmp:
             c = sqlite3.connect(os.path.join(tmp, "messages.db"))
-            c.execute("CREATE TABLE messages (id TEXT, chat_jid TEXT, content TEXT, is_from_me BOOLEAN, quoted_message_id TEXT)")
-            c.executemany("INSERT INTO messages VALUES (?,?,?,?,?)", [
-                ("a", "o", "add meeting 14:30", 0, None), ("b", "o", "changed to 13:00", 0, "a"),
-                ("c", "o", "hi", 0, None)])
+            c.execute("CREATE TABLE messages (id TEXT, chat_jid TEXT, content TEXT, is_from_me BOOLEAN, "
+                      "quoted_message_id TEXT, media_type TEXT, filename TEXT)")
+            c.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?,?)", [
+                ("a", "o", "add meeting 14:30", 0, None, "", ""), ("b", "o", "changed to 13:00", 0, "a", "", ""),
+                ("c", "o", "hi", 0, None, "", ""),
+                # #375: a reply to a PDF we sent with @@FILE (no caption) lost its quote
+                ("f", "o", "", 1, None, "document", "mom-travel-insurance-he.pdf"),
+                ("g", "o", "remind me", 0, "f", "", ""),
+                ("i", "o", "the plan", 1, None, "image", "plan.png"), ("j", "o", "ok", 0, "i", "", ""),
+                ("v", "o", "", 1, None, "audio", None), ("w", "o", "huh?", 0, "v", "", "")])
             c.commit(); c.close()
             old = relay.CFG
             relay.CFG = {"bridge": {"store": tmp}}
             try:
                 self.assertIn("add meeting 14:30", relay.quoted_text("o", "b"))
                 self.assertEqual(relay.quoted_text("o", "c"), "")
+                self.assertEqual(relay.quoted_text("o", "g"),
+                                 "[Replying to your file: mom-travel-insurance-he.pdf]\n")
+                self.assertEqual(relay.quoted_text("o", "j"), '[Replying to your image plan.png: "the plan"]\n')
+                self.assertEqual(relay.quoted_text("o", "w"), "[Replying to your voice message: (no name)]\n")
             finally:
                 relay.CFG = old
 

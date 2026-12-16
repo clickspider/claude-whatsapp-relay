@@ -1005,19 +1005,32 @@ def quotes_us(chat, msg_id):
     return bool(row)
 
 
+QUOTED_MEDIA_KIND = {"document": "file", "image": "image", "video": "video", "audio": "voice message",
+                     "sticker": "sticker"}
+
+
 def quoted_text(chat, msg_id):
-    """Text of the message this one replies to (quotes), or ''."""
+    """What the message this one replies to (quotes) was, or ''. A quoted file, image, video or voice
+    message often has no text (a @@FILE send has no caption), so it is named by its kind and file name."""
     try:
         c = db("messages.db")
-        row = c.execute("SELECT q.content, q.is_from_me FROM messages m JOIN messages q "
+        row = c.execute("SELECT q.content, q.is_from_me, q.media_type, q.filename FROM messages m JOIN messages q "
                         "ON q.id = m.quoted_message_id AND q.chat_jid = m.chat_jid "
                         "WHERE m.id = ? AND m.chat_jid = ?", (msg_id, chat)).fetchone()
         c.close()
     except sqlite3.OperationalError:  # no bridge db, or an older bridge without quoted_message_id
         row = None
-    if not row or not row[0]:
+    if not row:
         return ""
-    return f"[Replying to {'your' if row[1] else 'an earlier'} message: \"{row[0][:500]}\"]\n"
+    content, mine, mtype, fname = row
+    who = "your" if mine else "an earlier"
+    kind = QUOTED_MEDIA_KIND.get(mtype or "")
+    if not kind:
+        return f"[Replying to {who} message: \"{content[:500]}\"]\n" if content else ""
+    name = f" {fname[:120]}" if fname else ""
+    if content:
+        return f"[Replying to {who} {kind}{name}: \"{content[:500]}\"]\n"
+    return f"[Replying to {who} {kind}:{name or ' (no name)'}]\n"
 
 
 def newer_in_chat(chat, msg_id):
