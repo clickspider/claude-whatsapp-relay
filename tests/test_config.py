@@ -236,6 +236,7 @@ class QuoteTrigger(unittest.TestCase):
                 relay.CFG = old
 
     def test_quoted_text_shown(self):
+        from unittest import mock
         import sqlite3
         with tempfile.TemporaryDirectory() as tmp:
             c = sqlite3.connect(os.path.join(tmp, "messages.db"))
@@ -248,7 +249,11 @@ class QuoteTrigger(unittest.TestCase):
                 ("f", "o", "", 1, None, "document", "mom-travel-insurance-he.pdf"),
                 ("g", "o", "remind me", 0, "f", "", ""),
                 ("i", "o", "the plan", 1, None, "image", "plan.png"), ("j", "o", "ok", 0, "i", "", ""),
-                ("v", "o", "", 1, None, "audio", None), ("w", "o", "huh?", 0, "v", "", "")])
+                ("v", "o", "", 1, None, "audio", None), ("w", "o", "huh?", 0, "v", "", ""),
+                ("x", "o", "", 1, None, "video", "a\nb" + "z" * 200 + ".mp4"), ("y", "o", "?", 0, "x", "", ""),
+                ("s", "o", "", 0, None, "sticker", ""), ("t", "o", "lol", 0, "s", "", ""),
+                ("p", "o", "#12 screenshot of the bug", 1, None, "image", "IMG_1.jpg"),
+                ("q", "o", "/stop", 0, "p", "", "")])
             c.commit(); c.close()
             old = relay.CFG
             relay.CFG = {"bridge": {"store": tmp}}
@@ -257,8 +262,13 @@ class QuoteTrigger(unittest.TestCase):
                 self.assertEqual(relay.quoted_text("o", "c"), "")
                 self.assertEqual(relay.quoted_text("o", "g"),
                                  "[Replying to your file: mom-travel-insurance-he.pdf]\n")
-                self.assertEqual(relay.quoted_text("o", "j"), '[Replying to your image plan.png: "the plan"]\n')
+                self.assertEqual(relay.quoted_text("o", "j"), '[Replying to your message: "the plan" (image plan.png)]\n')
                 self.assertEqual(relay.quoted_text("o", "w"), "[Replying to your voice message: (no name)]\n")
+                self.assertEqual(relay.quoted_text("o", "y"), "[Replying to your video: a b" + "z" * 117 + "]\n")
+                self.assertEqual(relay.quoted_text("o", "t"), "[Replying to an earlier sticker: (no name)]\n")
+                # a reply to a captioned "#12" photo still routes to thread #12 (review F1)
+                with mock.patch.object(relay, "OWNER", "o"):
+                    self.assertEqual(relay.stop_target("q", "/stop"), {"#12"})
             finally:
                 relay.CFG = old
 

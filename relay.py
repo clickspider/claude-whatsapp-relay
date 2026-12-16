@@ -1027,9 +1027,9 @@ def quoted_text(chat, msg_id):
     kind = QUOTED_MEDIA_KIND.get(mtype or "")
     if not kind:
         return f"[Replying to {who} message: \"{content[:500]}\"]\n" if content else ""
-    name = f" {fname[:120]}" if fname else ""
-    if content:
-        return f"[Replying to {who} {kind}{name}: \"{content[:500]}\"]\n"
+    name = f" {' '.join(fname.split())[:120]}" if fname else ""  # a file name is untrusted: no newlines
+    if content:  # caption first, so QUOTED_TAG_RE still routes a captioned "#n ..." to its thread
+        return f"[Replying to {who} message: \"{content[:500]}\" ({kind}{name})]\n"
     return f"[Replying to {who} {kind}:{name or ' (no name)'}]\n"
 
 
