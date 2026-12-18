@@ -788,7 +788,7 @@ def send_text(chat, text, quote=None, mentions=None):
             payload["mentions"] = mentions
         if quote and i == 0:
             payload.update(quoted_message_id=quote[0], quoted_sender_jid=quote[1],
-                           quoted_content=(quote[2] or "")[:500])
+                           quoted_content=re.sub(r"^\(EDITED: .*?do not repeat your answer\.\)\n", "", quote[2] or "", flags=re.S)[:500])  # never show our edit note in the quote
         api("send", payload)
 
 
