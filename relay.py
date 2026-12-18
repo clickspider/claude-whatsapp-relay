@@ -2905,13 +2905,13 @@ CONTACT_ADD, CONTACT_NO = "Add", "Don't add"
 CONTACT_OK_HOURS = 2  # an older proposal is never added: propose it again
 CONTACT_JID_RE = re.compile(r"^[1-9]\d{7,14}@s\.whatsapp\.net$")  # one person; groups stay a hand edit
 CONTACT_TZ_RE = re.compile(r"^[A-Za-z]+(/[A-Za-z0-9_+-]+){0,2}$")
-CONTACT_BOOL = ("live", "use_owner_voice", "status_marks", "quiet_hours", "inbox", "images", "videos", "files", "gifs")
+CONTACT_BOOL = ("live", "use_owner_voice", "status_marks", "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions")
 CONTACT_INT = {"max_context_tokens": (10_000, 200_000), "self_per_day": (0, 50), "turns_per_day": (0, 200),
                "trial_hours": (0, 720), "leads_per_day": (1, 100)}
 CONTACT_BASE = {"live": True, "trust": "reply", "trigger": "all", "use_owner_voice": True, "status_marks": False,
                 "inbox": True, "max_context_tokens": 100_000}
 CONTACT_KEYS = ("name", "jid", "live", "trust", "trigger", "use_owner_voice", "status_marks", "timezone",
-                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "lead_prefix", "lead_also", "booking") + tuple(CONTACT_INT)
+                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions", "lead_prefix", "lead_also", "booking") + tuple(CONTACT_INT)
 CONTACT_LEAD = "lead"  # '@@CONTACT: <name> | lead | lead_prefix=<text> | ...' = a lead agent (#242), no phone
 
 
