@@ -13,7 +13,7 @@ Owner commands for an agent named <n>:
 All user-specific values live in the config file. See SECURITY.md.
 """
 import base64, contextlib, csv, datetime, difflib, email.utils, fcntl, hashlib, json, os, queue, random, re, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading, time
-import urllib.error, urllib.parse, urllib.request, uuid, wave
+import ipaddress, socket, urllib.error, urllib.parse, urllib.request, uuid, wave
 from collections import Counter, defaultdict, deque
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -24,6 +24,15 @@ except ImportError:  # Python < 3.11
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep"]
+# #386 (Daniel 18 Dec 2026 15:53): agent browser = true -> the owner's Comet via --chrome, READ-ONLY tools only.
+# Fixed list: no form filling, uploads or page scripts. Comet holds the owner's logins: the agent RULES keep it
+# to public pages; the deny list keeps the write tools out even if a later CLI allows them by default.
+BROWSER_TOOLS = ["mcp__claude-in-chrome__" + t for t in ("tabs_context_mcp", "tabs_create_mcp", "navigate",
+                 "get_page_text", "read_page", "find", "computer", "tabs_close_mcp")]
+BROWSER_DENY = ["mcp__claude-in-chrome__" + t for t in ("form_input", "file_upload", "upload_image",
+                "javascript_tool", "gif_creator", "read_console_messages", "read_network_requests",
+                "list_connected_browsers", "select_browser", "switch_browser", "resize_window", "browser_batch")]
+BROWSER_SITES_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(,[a-z0-9-]+(\.[a-z0-9-]+)+){0,29}$")
 WEB_TOOLS = ["WebSearch", "WebFetch"]  # opt-in per agent, MED: web pages can carry injected text
 OPT_TOOLS = WEB_TOOLS + ["Skill"]  # Skill: only skills from the agent's plugin_dirs (+ built-ins)
 PERMISSION_MODES = {"default", "acceptEdits", "plan", "auto", "dontAsk"}
@@ -116,7 +125,7 @@ AGENT_DEFAULTS = {"name": "", "jid": "", "live": False, "trust": "draft", "trigg
                   "read_only": [], "checkins": False, "timezone": "", "tools": FILE_TOOLS,
                   "extra_mcp_config": "", "extra_allowed_tools": [], "extra_disallowed_tools": [],
                   "unrestricted": False, "load_claude_connectors": False, "plugin_dirs": [], "max_context_tokens": 200_000, "inbox": False,
-                  "group_label": "", "ask_contact": False, "use_owner_voice": None, "quiet_hours": True, "gifs": False, "images": False, "videos": False, "files": False, "mentions": False,
+                  "group_label": "", "ask_contact": False, "use_owner_voice": None, "quiet_hours": True, "gifs": False, "images": False, "videos": False, "files": False, "mentions": False, "browser": False, "browser_sites": "",
                   "self_per_day": 0, "auto_reply": "", "turns_per_day": None, "trial_hours": 0,
                   "turns_message": "", "trial_message": "", "status_marks": True,
                   "lead_prefix": "", "lead_also": "", "leads_per_day": 20, "leads_csv": "", "rules": "", "booking": ""}
@@ -320,6 +329,14 @@ def validate(cfg):
             err.append(f"agent {n}: unrestricted needs danger.allow_unrestricted_agents = true.")
         if a["load_claude_connectors"] and not a["unrestricted"]:
             err.append(f"agent {n}: load_claude_connectors needs unrestricted = true.")
+        if not isinstance(a["browser"], bool):
+            err.append(f"agent {n}: browser must be true or false.")
+        elif a["browser"] and a["unrestricted"]:  # its connectors path turns hooks off: no site guard
+            err.append(f"agent {n}: browser = true needs a restricted agent (unrestricted turns the site guard off).")
+        if not isinstance(a["browser_sites"], str) or a["browser_sites"] and not BROWSER_SITES_RE.match(a["browser_sites"]):
+            err.append(f"agent {n}: browser_sites must be domains split by commas, e.g. \"yad2.co.il,carwiz.co.il\".")
+        elif a["browser"] and not a["browser_sites"]:
+            warn.append(f"agent {n}: browser = true with no browser_sites: it can open no page.")
         if a["extra_allowed_tools"] and not (a["extra_mcp_config"] or a["unrestricted"]):
             warn.append(f"agent {n}: extra_allowed_tools has no effect without extra_mcp_config.")
         if a["extra_mcp_config"] and not os.path.isfile(a["extra_mcp_config"]):
@@ -516,6 +533,13 @@ def inbox_hooks(inbox, tag=""):
     return {"hooks": {"PostToolUse": h, "Stop": h}}
 
 
+BROWSER_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "browser_guard.py")
+
+
+def browser_sites(a):
+    return [x for x in str(a.get("browser_sites") or "").split(",") if x]
+
+
 def agent_args(cfg, a, sid, new):
     """Audit H1: every agent is --restricted + --strict-mcp-config + file tools + own folders,
     unless the owner opted into 'unrestricted' (two danger switches)."""
@@ -523,6 +547,7 @@ def agent_args(cfg, a, sid, new):
     settings = {}
     claude, tools = cfg["paths"]["claude"], ",".join(t for t in a["tools"] if t in FILE_TOOLS + OPT_TOOLS)
     web = [t for t in a["tools"] if t in OPT_TOOLS]
+    chrome, chrome_deny = (BROWSER_TOOLS, BROWSER_DENY) if a["browser"] else ([], [])
     if a["unrestricted"] and cfg["danger"]["allow_unrestricted_agents"]:
         # claude.ai connectors (Gmail etc.) only load with your user settings. Opt-in: hooks and
         # auto memory stay off and tools not listed are denied, but your global CLAUDE.md loads.
@@ -531,10 +556,10 @@ def agent_args(cfg, a, sid, new):
         # Glob/Grep are not listed: the CLI allows them in the working folders (--add-dir) only.
         reads = [a["dir"], a["home"]] + a["read_also"] + [d for d in a["write_also"] if d not in a["read_also"]]
         args = [claude, "-p", "--setting-sources", "user" if con else "", "--tools", tools,
-                "--allowedTools", ",".join(a["extra_allowed_tools"] + [f"Read(/{d}/**)" for d in reads]
+                "--allowedTools", ",".join(a["extra_allowed_tools"] + chrome + [f"Read(/{d}/**)" for d in reads]
                                          + [f"Edit(/{a['home']}/**)"]
                                          + [f"{t}(/{d}/**)" for d in a["write_also"] for t in ("Edit", "Write")]),
-                "--disallowedTools", ",".join(a["extra_disallowed_tools"]),
+                "--disallowedTools", ",".join(a["extra_disallowed_tools"] + chrome_deny),
                 "--append-system-prompt-file", rules, "--add-dir", a["home"]]
         if a["extra_mcp_config"]:
             args += ["--mcp-config", a["extra_mcp_config"]]
@@ -548,11 +573,13 @@ def agent_args(cfg, a, sid, new):
                 "--add-dir", a["home"]]
         if a["extra_mcp_config"]:
             args += ["--mcp-config", a["extra_mcp_config"]]
-        if a["extra_mcp_config"] and a["extra_allowed_tools"] or web:
-            args += ["--allowedTools", ",".join((a["extra_allowed_tools"] if a["extra_mcp_config"] else []) + web)]
-        if a["extra_disallowed_tools"]:
-            args += ["--disallowedTools", ",".join(a["extra_disallowed_tools"])]
+        if a["extra_mcp_config"] and a["extra_allowed_tools"] or web or chrome:
+            args += ["--allowedTools", ",".join((a["extra_allowed_tools"] if a["extra_mcp_config"] else []) + web + chrome)]
+        if a["extra_disallowed_tools"] or chrome_deny:
+            args += ["--disallowedTools", ",".join(a["extra_disallowed_tools"] + chrome_deny)]
         deny = []
+    if a["browser"]:
+        args.append("--chrome")
     for extra in a["read_also"] + [d for d in a["write_also"] if d not in a["read_also"]]:
         args += ["--add-dir", extra]
     for d in a["plugin_dirs"]:
@@ -560,6 +587,14 @@ def agent_args(cfg, a, sid, new):
     deny += agent_write_denies(a) + [f"{t}(/{p})" for p in a["read_only"] for t in ("Edit", "Write")]
     if deny:
         settings["permissions"] = {"deny": deny}
+    if a["browser"]:  # #386 review F1/F3: only listed sites, only looking actions (fails closed)
+        state = os.path.join(tempfile.gettempdir(), f"relay-browser-tabs-{a['name']}.json")  # not in its folders
+        with contextlib.suppress(OSError):
+            os.remove(state)  # r2 P2: Chrome reuses tab ids after a restart; every run starts with no own tab
+        guard = " ".join([shlex.quote(sys.executable), "-I", shlex.quote(BROWSER_GUARD), "--state", shlex.quote(state)]
+                         + [shlex.quote(x) for x in browser_sites(a)])
+        hook = [{"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": guard}]}]
+        settings["hooks"] = {"PreToolUse": hook, "PostToolUse": hook}
     if settings:
         args += ["--settings", json.dumps(settings)]
     voice = owner_voice(cfg) if agent_voice(a) else ""
@@ -1147,7 +1182,9 @@ def media_prompt(a):
         return ""
     return ("\nMEDIA: to send a file from your home folder, add one line per file: "
             + "; ".join(f"'@@{m}: <path in your home> | <caption>' for a {what}" for m, what in kinds)
-            + ". No other file can be sent. Never say a file is sent unless you added its line.")
+            + ". No other file can be sent. Never say a file is sent unless you added its line."
+            + (" A picture may also be a public https image link (jpeg/png/webp, max 5 MB): "
+               "'@@IMAGE: https://... | <caption>'; the relay downloads and sends it." if a.get("images") else ""))
 
 
 def react_prompt(cfg):
@@ -1878,7 +1915,7 @@ CONTACT_RULES = (
     "too. A thread that needs a contact writes the RULES.md and gives you the @@CONTACT line."
     "\nCONFIG: to change a setting of an agent that exists, never edit relay.config.toml either. Add one line "
     "'@@CONFIG: <agent> | key=value | ... | note=<why, one line>'. Keys: the @@CONTACT keys (images, videos, files, gifs = "
-    "the agent may send pictures / videos / PDFs / GIFs, only files inside its own home folder, so copy them there first). Never name, jid, tools, paths or the global sections: those stay the owner's hand edit. "
+    "the agent may send pictures / videos / PDFs / GIFs, only files inside its own home folder, so copy them there first; mentions = real WhatsApp tags of its members; browser = read-only use of the owner's Comet for pages that block it). Never name, jid, tools, paths or the global sections: those stay the owner's hand edit. "
     "The relay shows the owner the exact lines before and after and an 'Apply / Don't apply' poll; only that vote "
     "changes the file, and the relay restarts by itself. Do not ask in text too. A thread gives you the line."
     "\nPING: to nudge a lead who stopped mid-intro (a lead agent has no inbox), add one line "
@@ -2905,13 +2942,13 @@ CONTACT_ADD, CONTACT_NO = "Add", "Don't add"
 CONTACT_OK_HOURS = 2  # an older proposal is never added: propose it again
 CONTACT_JID_RE = re.compile(r"^[1-9]\d{7,14}@s\.whatsapp\.net$")  # one person; groups stay a hand edit
 CONTACT_TZ_RE = re.compile(r"^[A-Za-z]+(/[A-Za-z0-9_+-]+){0,2}$")
-CONTACT_BOOL = ("live", "use_owner_voice", "status_marks", "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions")
+CONTACT_BOOL = ("live", "use_owner_voice", "status_marks", "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions", "browser")
 CONTACT_INT = {"max_context_tokens": (10_000, 200_000), "self_per_day": (0, 50), "turns_per_day": (0, 200),
                "trial_hours": (0, 720), "leads_per_day": (1, 100)}
 CONTACT_BASE = {"live": True, "trust": "reply", "trigger": "all", "use_owner_voice": True, "status_marks": False,
                 "inbox": True, "max_context_tokens": 100_000}
 CONTACT_KEYS = ("name", "jid", "live", "trust", "trigger", "use_owner_voice", "status_marks", "timezone",
-                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions", "lead_prefix", "lead_also", "booking") + tuple(CONTACT_INT)
+                "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions", "browser", "browser_sites", "lead_prefix", "lead_also", "booking") + tuple(CONTACT_INT)
 CONTACT_LEAD = "lead"  # '@@CONTACT: <name> | lead | lead_prefix=<text> | ...' = a lead agent (#242), no phone
 
 
@@ -2944,7 +2981,7 @@ def parse_keys(parts):
             f[k] = v.lower() == "true"
         elif k in CONTACT_INT and re.fullmatch(r"\d{1,6}", v):
             f[k] = int(v)
-        elif k in ("trust", "trigger", "timezone", "lead_prefix", "lead_also", "booking") and eq:
+        elif k in ("trust", "trigger", "timezone", "lead_prefix", "lead_also", "booking", "browser_sites") and eq:
             f[k] = v
         elif p:
             err.append(f"'{p}' is not allowed (keys: {', '.join(CONTACT_KEYS[2:])}, note)")
@@ -2994,6 +3031,8 @@ def check_values(f):
     for k, (lo, hi) in CONTACT_INT.items():
         if k in f and (not isinstance(f[k], int) or isinstance(f[k], bool) or not lo <= f[k] <= hi):
             err.append(f"{k} must be a whole number {lo}-{hi}")
+    if "browser_sites" in f and not BROWSER_SITES_RE.match(str(f["browser_sites"])):
+        err.append("browser_sites must be domains split by commas, e.g. yad2.co.il,carwiz.co.il")
     if "lead_prefix" in f and not lead_prefix_ok(f["lead_prefix"]):
         err.append(LEAD_PREFIX_ERR)
     if f.get("lead_also") and not lead_also_ok(f["lead_also"]):
@@ -3383,7 +3422,9 @@ def config_gate_ask(line):
     diff = list(difflib.unified_diff(text.split("\n"), new_text.split("\n"), lineterm="", n=1))[2:]
     first = "".join(f"\n\nInbox note {x}: {name}'s helper sends it right after Apply, with no draft step:\n{t}"
                     for x, t in notes)
-    send_text(OWNER, f"Change to relay.config.toml, agent {name}:\n\n" + "\n".join(diff) + first)
+    risk = ("\n\nbrowser = true: this agent uses YOUR Comet, where your accounts are logged in. The relay lets it "
+            "open only the browser_sites and only look (no clicks or typing)." if changes.get("browser") is True else "")
+    send_text(OWNER, f"Change to relay.config.toml, agent {name}:\n\n" + "\n".join(diff) + first + risk)
     question = f"Apply to {name}: " + ", ".join(f"{k} = {toml_val(v)}" for k, v in changes.items()) + "?"
     question = question if len(question) <= 250 else question[:236] + "… (see above)?"
     try:
@@ -3947,6 +3988,60 @@ def media_route(a, m):
     return (out["IMAGE"], out["VIDEO"], out["FILE"]), dropped
 
 
+IMAGE_URL_MAX = 5 * 1024 * 1024
+IMAGE_URL_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kw):
+        return None  # a redirect could point inside the LAN: the check below saw only the first host
+
+
+def fetch_image_url(url, dest_dir):
+    """#386: '@@IMAGE: https://... | caption' -> download a PUBLIC image (https, public IPs only, no
+    redirects, jpeg/png/webp, max 5 MB) into dest_dir. -> its path. Raises ValueError with the reason."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("only https image links")
+    for info in socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP):
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise ValueError("not a public host")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"})
+    with urllib.request.build_opener(_NoRedirect).open(req, timeout=20) as r:
+        ext = IMAGE_URL_TYPES.get(r.headers.get_content_type())
+        if not ext:
+            raise ValueError(f"not a jpeg/png/webp image ({r.headers.get_content_type()})")
+        data, end = b"", time.time() + 60  # r2 P3: a whole-download deadline, not only per read
+        while len(data) <= IMAGE_URL_MAX and time.time() < end:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            data += chunk
+        if time.time() >= end:
+            raise ValueError("image download took over 60 s")
+    if len(data) > IMAGE_URL_MAX or len(data) < 100:
+        raise ValueError("image too big (over 5 MB) or empty")
+    os.makedirs(dest_dir, exist_ok=True)
+    out = os.path.join(dest_dir, "image" + ext)
+    with open(out, "wb") as f:
+        f.write(data)
+    return out
+
+
+SHOT_DIR_RE = re.compile(r"^claude-chrome-screenshots-[A-Za-z0-9_-]+$")
+SHOT_NAME_RE = re.compile(r"^screenshot-\d+-\d+\.(jpg|jpeg|png)$")
+SHOT_MAX_AGE = 1800  # ponytail: a 30-min window; the folder name is random per session, so an agent cannot aim at
+# another session's screenshots (e.g. a thread's bank page) without its path. Tie to the session if this is not enough.
+
+
+def browser_shot_ok(p):
+    """A screenshot the Chrome extension saved (save_to_disk) in the temp folder, at most 30 minutes old."""
+    d = os.path.dirname(p)
+    return (os.path.realpath(os.path.dirname(d)) == os.path.realpath(tempfile.gettempdir())
+            and bool(SHOT_DIR_RE.match(os.path.basename(d))) and bool(SHOT_NAME_RE.match(os.path.basename(p)))
+            and os.path.isfile(p) and time.time() - os.path.getmtime(p) < SHOT_MAX_AGE)
+
+
 VIDEO_MAX_MB = 32  # ponytail: keeps the upload inside the bridge's 60 s write timeout on a normal line; raise with care
 
 
@@ -3956,8 +4051,22 @@ def send_agent_image(a, chat, spec, exts=(".jpg", ".jpeg", ".png", ".webp"), max
     @@FILE: the same for PDFs (agents with files = true).
     Only such files inside the agent's home; anything else is refused with a note to the owner."""
     path, _, caption = spec.partition("|")
+    link = path.strip().strip("'\"")
+    if link.lower().startswith(("https://", "http://")) and ".jpg" in exts:  # #386: a public image link
+        try:
+            out = fetch_image_url(link, os.path.join(CFG["bridge"]["outbox"], uuid.uuid4().hex[:8]))
+        except Exception as e:
+            return send_text(OWNER, f"🔔 {a['name']}: image link not sent ({link[:80]}: {e})")
+        try:
+            api("send", {"recipient": chat, "message": caption.strip(), "media_path": out})
+            log_thread(a, "AGENT (image)", f"{link[:120]} {caption.strip()}".strip())
+        except Exception as e:
+            send_text(OWNER, f"🔔 {a['name']}: media maybe not sent, check the chat before you resend ({link[:80]}: {e})")
+        return
     root = os.path.realpath(a["home"])
     p = os.path.realpath(os.path.join(root, os.path.expanduser(path.strip().strip("'\""))))
+    if a.get("browser") and browser_shot_ok(p) and ".jpg" in exts:  # #386: its own fresh Comet screenshot/zoom
+        root = os.path.dirname(p)
     if not (p.startswith(root + os.sep) and os.path.isfile(p)
             and p.lower().endswith(exts)):
         return send_text(OWNER, f"🔔 {a['name']}: file not sent ({path.strip()} is not a {'/'.join(exts)} file in its home)")
@@ -5391,7 +5500,7 @@ def mail_alert_run(a, prompt):
     """#214 r2 F3: a one-shot run, read-only built-ins, no MCP (no browser), no session: the mail text never
     reaches a tool that can send data out, nor the agent's later turns (no reminder planted from it either)."""
     ro = dict(a, tools=[t for t in a["tools"] if t in ("Read", "Glob", "Grep")], extra_mcp_config="",
-              extra_allowed_tools=[], plugin_dirs=[])
+              extra_allowed_tools=[], plugin_dirs=[], browser=False)  # #386 F2: never the owner's browser
     r = run_claude(agent_args(CFG, ro, "", True)[:-2] + ["--strict-mcp-config", "--no-session-persistence"],
                    a["dir"], prompt)
     if r.returncode != 0 and not r.stdout.strip():
@@ -6358,7 +6467,7 @@ def risk_lines(cfg):
     for a in all_agents:
         unres = a["unrestricted"]
         web = [t for t in a["tools"] if t in OPT_TOOLS]
-        lvl = "HIGH" if unres or a["extra_mcp_config"] else ("MED" if a["trust"] == "reply" or web else "LOW")
+        lvl = "HIGH" if unres or a["extra_mcp_config"] or a["browser"] else ("MED" if a["trust"] == "reply" or web else "LOW")
         kind = ("group" if a["jid"].endswith("@g.us") else
                 f"LEAD agent (answers up to {a['leads_per_day']} NEW numbers a day whose first text starts with "
                 f"'{a['lead_prefix']}'" + (f" or holds '{a['lead_also']}' anywhere" if a["lead_also"] else "") + ")"
@@ -6369,6 +6478,7 @@ def risk_lines(cfg):
                     f"trigger={a['trigger']}, home={a['home']}"
                     + (", UNRESTRICTED (no --restricted, no --strict-mcp-config; tools: "
                        + ", ".join(a["extra_allowed_tools"]) + ")" if unres else ", --restricted")
+                    + (", BROWSER: the owner's Comet, read-only tools (logged-in accounts!)" if a["browser"] else "")
                     + (", LOADS claude.ai connectors + your global CLAUDE.md" if unres and a["load_claude_connectors"] else "")
                     + (f", extra MCP {a['extra_mcp_config']}" if a["extra_mcp_config"] else "")
                     + (f", extra tools: {', '.join(web)}" if web else "")

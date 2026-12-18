@@ -361,6 +361,8 @@ bridge_label = "com.claude-whatsapp-relay.bridge"
 # videos = false                        # true = it may send .mp4/.mov (max 32 MB) from its home with @@VIDEO: <path> | <caption>
 # files = false                         # true = it may send PDFs from its home with @@FILE: <path>
 # mentions = false                       # true = it may tag a person from members with @@MENTION: <name> (groups; tag only, no DMs)
+# browser = false                        # true = READ-ONLY use of YOUR Comet (--chrome) when a page blocks it: only browser_sites, only look (screenshot/scroll), never click or type
+# browser_sites = ""                     # domains it may open in Comet, split by commas, e.g. "yad2.co.il,carwiz.co.il"; empty = none
 # inbox = false                          # your Claude may leave it notes in agents/<name>/inbox/
 # use_owner_voice = true                 # write like you (owner.voice_file). Not set = on only in own-number
 #                                        # mode, where its replies come from your own number; with a second
