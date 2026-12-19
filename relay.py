@@ -1912,7 +1912,11 @@ CONTACT_RULES = (
     "timezone, max_context_tokens, self_per_day, turns_per_day, trial_hours. Defaults: live, trust=reply, "
     "trigger=all, the owner's voice, no status marks, inbox on. The relay shows the owner the block and an "
     "'Add / Don't add' poll; only that vote adds it, and the relay restarts by itself. Do not ask in text "
-    "too. A thread that needs a contact writes the RULES.md and gives you the @@CONTACT line."
+    "too. A thread that needs a contact writes the RULES.md and gives you the @@CONTACT line. A GROUP agent "
+    "(a WhatsApp group with the helper number in it): the thread writes {agents}/<name>/RULES.md and "
+    "{agents}/<name>/config-block.toml (exactly one [[agent]] with the group jid, members, group_label, its own "
+    "home, read_also, tools), and gives you '@@CONTACT: <name> | group | note=<who, one line>'. The relay "
+    "checks every key, shows the whole block and asks the same Add / Don't add poll."
     "\nCONFIG: to change a setting of an agent that exists, never edit relay.config.toml either. Add one line "
     "'@@CONFIG: <agent> | key=value | ... | note=<why, one line>'. Keys: the @@CONTACT keys (images, videos, files, gifs = "
     "the agent may send pictures / videos / PDFs / GIFs, only files inside its own home folder, so copy them there first; mentions = real WhatsApp tags of its members; browser = read-only use of the owner's Comet for pages that block it). Never name, jid, tools, paths or the global sections: those stay the owner's hand edit. "
@@ -2950,6 +2954,17 @@ CONTACT_BASE = {"live": True, "trust": "reply", "trigger": "all", "use_owner_voi
 CONTACT_KEYS = ("name", "jid", "live", "trust", "trigger", "use_owner_voice", "status_marks", "timezone",
                 "quiet_hours", "inbox", "images", "videos", "files", "gifs", "mentions", "browser", "browser_sites", "lead_prefix", "lead_also", "booking") + tuple(CONTACT_INT)
 CONTACT_LEAD = "lead"  # '@@CONTACT: <name> | lead | lead_prefix=<text> | ...' = a lead agent (#242), no phone
+# #388 (owner 19 Dec 2026 09:25, "let me vote in a poll from my phone"): '@@CONTACT: <name> | group | note=<who>'
+# = a group agent. Its whole block comes from <agents>/<name>/config-block.toml (written by a thread), is checked
+# key by key below, shown whole, and stored as values in the poll record (the file can change; the vote cannot).
+CONTACT_GROUP = "group"
+GROUP_BLOCK = "config-block.toml"
+GROUP_JID_RE = re.compile(r"^[0-9]{10,30}@g\.us$")
+GROUP_KEYS = ("auto_reply", "group_label", "members", "home", "read_also", "tools", "extra_mcp_config",
+              "extra_allowed_tools", "extra_disallowed_tools")
+GROUP_LABEL_RE = re.compile(r"^[A-Za-z0-9 .,:'()-]{1,60}$")
+GROUP_MEMBER_RE = re.compile(r"^[A-Za-z][A-Za-z .'-]{0,30}$")
+GROUP_DENY_RE = re.compile(r"^[A-Za-z_]+(\([^\n,()]{1,300}\))?$")  # restrict-only rules; no comma (joined by ",")
 
 
 def parse_contact(line):
@@ -2959,7 +2974,11 @@ def parse_contact(line):
     if len(parts) < 2:
         return f, note, ["give at least '<name> | <phone>'"]
     f["name"] = parts[0].lower()
+    if parts[1].lower() == CONTACT_GROUP:
+        return parse_group(f["name"], parts[2:])
     num = re.sub(r"[\s+()-]", "", parts[1])
+    if num.endswith("@g.us"):
+        return f, note, [f"a group: write {GROUP_BLOCK} in its folder, then '<name> | {CONTACT_GROUP} | note=...'"]
     f["jid"] = "" if num.lower() == CONTACT_LEAD else num if "@" in num else num + "@s.whatsapp.net"
     if not f["jid"]:
         f["inbox"] = False  # a lead agent has no chat to send inbox notes to
@@ -2967,6 +2986,88 @@ def parse_contact(line):
     kv, note, err = parse_keys(parts[2:])
     f.update(kv)
     return f, note, err
+
+
+def parse_group(name, parts):
+    """'<name> | group | note=<who>' -> (the [[agent]] of <agents>/<name>/config-block.toml, note, errors)."""
+    note, err = "", []
+    for p in parts:
+        k, eq, v = (x.strip() for x in p.partition("="))
+        if k.lower() == "note" and eq:
+            note = v
+        elif p:
+            err.append(f"'{p}': a group takes its keys from {GROUP_BLOCK}, only note= goes on the line")
+    path = os.path.join(CFG["paths"]["agents_dir"], name, GROUP_BLOCK)
+    try:
+        with open(path, "rb") as h:
+            raw = tomllib.load(h)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        return {"name": name}, note, err + [f"{path}: {e}"]
+    blocks = raw.get("agent") if set(raw) == {"agent"} else None
+    if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
+        return {"name": name}, note, err + [f"{path} must hold exactly one [[agent]] and nothing else"]
+    f = dict(blocks[0])
+    if f.get("name") != name:
+        err.append(f"the block's name is not '{name}'")
+    if not GROUP_JID_RE.fullmatch(str(f.get("jid", ""))):
+        err.append("the block's jid is not a group jid (<digits>@g.us)")
+    return f, note, err
+
+
+def _under(p, root):  # casefold: APFS is case-insensitive, so ~/.SSH is ~/.ssh
+    p, root = p.casefold(), root.casefold()
+    return p == root or p.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def check_group(f, cfg):
+    """The group keys (#388). Folders and tools only where they cannot reach the relay, its config, the owner's
+    Claude settings or the whole owner folder; MCP configs and MCP tools only ones another agent already uses."""
+    err, n = [], str(f.get("name", ""))
+    base, adir, home = os.path.dirname(cfg["config_path"]), cfg["paths"]["agents_dir"], os.path.expanduser("~")
+    real = lambda p: os.path.realpath(_path(p, base))
+    if any(a["jid"] == f["jid"] for a in agents(cfg)):
+        err.append(f"{f['jid']} is already an agent")
+    m = f.get("members")
+    if not isinstance(m, dict) or not 1 <= len(m) <= 20 or not all(
+            isinstance(k, str) and re.fullmatch(r"[0-9]{5,20}", k) and isinstance(v, str) and GROUP_MEMBER_RE.fullmatch(v)
+            for k, v in m.items()):
+        err.append("members must be 1-20 entries \"<digits>\" = \"<Name>\"")
+    if not isinstance(f.get("group_label"), str) or not GROUP_LABEL_RE.fullmatch(f["group_label"]):
+        err.append("group_label must be 1-60 plain characters")
+    if f.get("browser"):  # review #388 F4: every member would steer the owner's logged-in browser
+        err.append("browser is not allowed on a group")
+    if f.get("auto_reply", "") not in ("", "smart"):
+        err.append("auto_reply must be \"\" or \"smart\"")
+    if "home" in f and (not isinstance(f["home"], str) or _path(f["home"], base) not in  # the path as written: no link
+                        (os.path.realpath(os.path.join(adir, n)), os.path.realpath(os.path.join(adir, n, "home")))):
+        err.append("home must be the agent's own folder (agents/<name> or agents/<name>/home)")
+    lists = {k: f.get(k, []) for k in ("read_also", "tools", "extra_allowed_tools", "extra_disallowed_tools")}
+    for k, v in lists.items():
+        if not isinstance(v, list) or len(v) > 10 or not all(isinstance(x, str) and x for x in v):
+            err.append(f"{k} must be a list of at most 10 texts")
+            lists[k] = []
+    if not set(lists["tools"]) <= set(FILE_TOOLS + OPT_TOOLS):
+        err.append(f"tools may only be {FILE_TOOLS + OPT_TOOLS}")
+    used_mcp = {a["extra_mcp_config"] for a in agents(cfg) if a["extra_mcp_config"]}
+    if "extra_mcp_config" in f and (not isinstance(f["extra_mcp_config"], str) or _path(f["extra_mcp_config"], base) not in used_mcp):
+        err.append("extra_mcp_config may only be a file another agent already uses")
+    used_tools = {t for a in agents(cfg) for t in a["extra_allowed_tools"]}
+    if not set(lists["extra_allowed_tools"]) <= used_tools:
+        err.append("extra_allowed_tools may only be tools another agent already has")
+    if not all(GROUP_DENY_RE.fullmatch(x) for x in lists["extra_disallowed_tools"]):
+        err.append("extra_disallowed_tools must be rules like Read(//path/.env*), no commas")
+    never = [os.path.realpath(os.path.expanduser(p)) for p in ("~/.claude", "~/.ssh", "~/.config", "~/Library")]
+    never += [os.path.realpath(p) for p in (base, HERE, cfg["bridge"]["store"], cfg["paths"]["state_dir"]) if p]
+    owner = os.path.realpath(cfg["owner"]["folder"]) if cfg["owner"]["folder"] else ""
+    for d in lists["read_also"]:
+        p = real(d)
+        if (not os.path.isabs(os.path.expanduser(d)) or not os.path.isdir(p) or not _under(p, home) or p == home
+                or p != _path(d, base)  # review #388 N1: a link could be re-pointed after the vote
+                or any(x.startswith(".") for x in os.path.relpath(p, home).split(os.sep))  # F5: ~/.aws, ~/.gnupg ...
+                or any(_under(p, x) or _under(x, p) for x in never) or (owner and _under(owner, p))):
+            err.append(f"read_also '{d}' is not allowed (an existing folder in the home folder; never the relay, "
+                       f"its config or state, ~/.claude, ~/.ssh, ~/Library, or the whole owner folder)")
+    return err
 
 
 def parse_keys(parts):
@@ -2991,8 +3092,9 @@ def parse_keys(parts):
 def check_contact(f, cfg):
     """Every rule a proposed contact must pass, against cfg (the config as it is on disk). [] = fine.
     Run again at the vote on the stored fields: the poll record is never trusted as text."""
-    err = [f"'{k}' is not allowed" for k in f if k not in CONTACT_KEYS]
     n, jid = str(f.get("name", "")), str(f.get("jid", ""))
+    group = bool(GROUP_JID_RE.fullmatch(jid))
+    err = [f"'{k}' is not allowed" for k in f if k not in CONTACT_KEYS + (GROUP_KEYS if group else ())]
     if not NAME_RE.match(n) or n in RESERVED_NAMES or n.startswith("as"):
         err.append(f"name '{n}' must be lowercase letters only, not {RESERVED_NAMES}, not starting with 'as'")
     elif any(a["name"] == n for a in agents(cfg)):
@@ -3004,6 +3106,8 @@ def check_contact(f, cfg):
             err.append("a lead agent needs trigger=all and no inbox or self_per_day")
     elif f.get("lead_also") or f.get("booking"):
         err.append("lead_also and booking work only on a lead agent ('lead' instead of the phone, and lead_prefix)")
+    elif group:
+        err += check_group(f, cfg)
     elif not CONTACT_JID_RE.match(jid):
         err.append(f"'{jid}' is not a phone number with country code (e.g. 972501234567)")
     elif jid == cfg["owner"]["jid"] or any(a["jid"] == jid and not a.get("lead_of") for a in agents(cfg)):
@@ -3013,6 +3117,9 @@ def check_contact(f, cfg):
             err.append(f"{k} is missing")
     if f.get("booking") and f.get("trust") != "reply":
         err.append("booking needs trust=reply")
+    if NAME_RE.match(n) and any(os.path.islink(x) for x in (os.path.join(cfg["paths"]["agents_dir"], n),
+                                                             os.path.join(cfg["paths"]["agents_dir"], n, "home"))):
+        err.append(f"agents/{n} or agents/{n}/home is a link: an agent's folders are real folders")
     if NAME_RE.match(n) and not os.path.isfile(os.path.join(cfg["paths"]["agents_dir"], n, "RULES.md")):
         err.append(f"write {os.path.join(cfg['paths']['agents_dir'], n, 'RULES.md')} first")
     return err + check_values(f)
@@ -3051,6 +3158,10 @@ def check_values(f):
 
 def toml_val(v):
     """A checked value as TOML (strings are regex-checked before, then JSON-quoted)."""
+    if isinstance(v, dict):  # #388: members (inline table)
+        return "{ " + ", ".join(f"{json.dumps(str(k))} = {toml_val(x)}" for k, x in v.items()) + " }"
+    if isinstance(v, list):  # #388: read_also, tools, ...
+        return "[" + ", ".join(toml_val(x) for x in v) + "]"
     return ("true" if v else "false") if isinstance(v, bool) else str(v) if isinstance(v, int) else json.dumps(v)
 
 
@@ -3062,7 +3173,7 @@ def contact_block(f, note):
     """The TOML lines, made only from checked values."""
     note = gate_note(note)
     head = f"# {note + ', ' if note else ''}added {owner_now():%d %b %Y %H:%M} on {CFG['owner']['name']}'s vote (contact gate)"
-    return "\n".join([head, "[[agent]]"] + [f"{k} = {toml_val(f[k])}" for k in CONTACT_KEYS if k in f]) + "\n"
+    return "\n".join([head, "[[agent]]"] + [f"{k} = {toml_val(f[k])}" for k in CONTACT_KEYS + GROUP_KEYS if k in f]) + "\n"
 
 
 def take_contacts(text, rx=CONTACT_RE):
@@ -3087,10 +3198,13 @@ def contact_gate_ask(line):
     if any(len(t) > CONTACT_NOTE_MAX for _, t in notes):  # shown whole or not at all (review #154 N3)
         return agent_note("relay", f"@@CONTACT not proposed: an inbox note of {f['name']} is longer than "
                                    f"{CONTACT_NOTE_MAX} characters, so the owner could not see all of it")
-    first = "".join(f"\n\nInbox note {x}: {f['name']}'s helper writes its first message from it, right after "
+    users = [a["name"] for a in agents(CFG) if f.get("extra_mcp_config")  # review #388 F3: whose tools these are
+             and a["extra_mcp_config"] == _path(f["extra_mcp_config"], os.path.dirname(CFG["config_path"]))]
+    first = (f"\n\nextra_mcp_config is used today by: {', '.join(users)}" if users else "") + "".join(f"\n\nInbox note {x}: {f['name']}'s helper writes its first message from it, right after "
                     f"Add, with no draft step:\n{t}" for x, t in notes)
     send_text(OWNER, f"New contact agent for relay.config.toml:\n\n{block}{first}")
-    question = (f"Add contact {f['name']} (+{f['jid'].split('@')[0]})?" if f["jid"] else
+    question = (f"Add group agent {f['name']} ({f['jid']})?" if GROUP_JID_RE.match(f["jid"]) else
+                f"Add contact {f['name']} (+{f['jid'].split('@')[0]})?" if f["jid"] else
                 f"Add lead agent {f['name']}? It answers every NEW number whose first message starts with "
                 f"\"{f['lead_prefix']}\".")
     try:

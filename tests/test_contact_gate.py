@@ -121,5 +121,84 @@ class ContactGate(unittest.TestCase):
         self.assertTrue(any("'stop'" in e for e in relay.validate(relay.load_config(hand))[0]))  # hand edit too
 
 
+    def test_group_block_shown_whole_checked_and_added_only_on_add(self):  # #388
+        gdir = os.path.realpath(os.path.join(self.tmp.name, "agents", "grp"))
+        os.makedirs(gdir)
+        open(os.path.join(gdir, "RULES.md"), "w").close()
+        shared = tempfile.mkdtemp(prefix="relay-test-388-", dir=os.path.expanduser("~"))
+        self.addCleanup(lambda: os.rmdir(shared))
+
+        def block(**over):
+            f = {"name": "grp", "jid": "120363413738890242@g.us", "live": True, "trust": "reply", "trigger": "listen",
+                 "auto_reply": "smart", "group_label": "GRP GROUP.", "members": {"972501234567": "Ran"},
+                 "home": gdir, "read_also": [shared], "tools": ["Read", "Grep", "WebFetch"],
+                 "extra_disallowed_tools": ["Read(//x/.env*)"], "self_per_day": 0, **over}
+            with open(os.path.join(gdir, "config-block.toml"), "w") as h:
+                h.write("[[agent]]\n" + "\n".join(f"{k} = {relay.toml_val(v)}" for k, v in f.items() if v is not None) + "\n")
+        before = open(self.conf).read()
+        with self.patch():
+            cases = (({"tools": ["Bash"]}, "tools may only"), ({"read_also": [os.path.expanduser("~/.claude")]}, "read_also"),
+                     ({"read_also": [os.path.expanduser("~")]}, "read_also"), ({"read_also": [self.tmp.name]}, "read_also"),
+                     ({"home": self.tmp.name}, "home must"), ({"members": {"x": "Ran"}}, "members must"),
+                     ({"write_also": ["/tmp"]}, "'write_also' is not allowed"), ({"extra_mcp_config": "/x.json"}, "extra_mcp_config"),
+                     ({"extra_allowed_tools": ["mcp__evil__x"]}, "extra_allowed_tools"),
+                     ({"extra_disallowed_tools": ["Read(a),Bash"]}, "extra_disallowed_tools"),
+                     ({"jid": "972501234567@s.whatsapp.net"}, "not a group jid"), ({"name": "other"}, "name is not"),
+                     ({"unrestricted": True}, "'unrestricted' is not allowed"), ({"browser": True}, "browser is not allowed"),
+                     ({"group_label": "G.\n"}, "group_label"), ({"members": {"\u0669\u0667\u0662\u0665\u0660": "Ran"}}, "members must"))
+            for bad, why in cases:
+                block(**bad)
+                relay.contact_gate_ask("grp | group | note=test")
+                self.assertIn(why, self.notes[-1], bad)
+            relay.contact_gate_ask("grp | group | trust=reply")  # keys go in the file, not on the line
+            relay.contact_gate_ask("grp | 120363413738890242@g.us")  # a group jid on the line: never
+            self.assertEqual((len(self.notes), self.calls), (18, []))
+            block()
+            relay.contact_gate_ask("grp | group | note=Ran group")
+            self.assertEqual(len(self.notes), 18)
+            self.assertIn('members = { "972501234567" = "Ran" }', self.sent[-1])
+            self.assertIn(f'read_also = ["{shared}"]', self.sent[-1])
+            self.assertIn("Add group agent grp", self.calls[-1][1]["question"])
+            block(tools=["Read", "Write"])  # the file changes after the poll: the shown values are added
+            relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Add")
+        cfg = relay.load_config(self.conf)
+        grp = [a for a in relay.agents(cfg) if a["name"] == "grp"]
+        self.assertEqual(len(grp), 1)
+        self.assertEqual((grp[0]["members"], grp[0]["tools"], grp[0]["read_also"], grp[0]["trigger"]),
+                         ({"972501234567": "Ran"}, ["Read", "Grep", "WebFetch"], [shared], "listen"))
+        self.assertEqual(relay.validate(cfg)[0], [])
+        self.assertTrue(open(self.conf).read().startswith(before.rstrip("\n")))
+
+    def test_group_read_also_case_and_links_refused(self):  # review #388 F1, F2
+        gdir = os.path.join(self.tmp.name, "agents", "grp")
+        os.makedirs(gdir)
+        open(os.path.join(gdir, "RULES.md"), "w").close()
+        shared = tempfile.mkdtemp(prefix="relay-test-388-", dir=os.path.expanduser("~"))
+        os.makedirs(os.path.join(shared, "own"))
+        self.addCleanup(lambda: (os.rmdir(os.path.join(shared, "own")), os.rmdir(shared)))
+        self.cfg["owner"]["folder"] = os.path.join(shared, "own")
+        flip = os.path.join(os.path.dirname(shared), os.path.basename(shared).upper())  # same folder on APFS
+
+        def ask(**over):
+            f = {"name": "grp", "jid": "120363413738890242@g.us", "trust": "reply", "trigger": "listen",
+                 "group_label": "G.", "members": {"972501234567": "Ran"}, **over}
+            with open(os.path.join(gdir, "config-block.toml"), "w") as h:
+                h.write("[[agent]]\n" + "\n".join(f"{k} = {relay.toml_val(v)}" for k, v in f.items()) + "\n")
+            relay.contact_gate_ask("grp | group | note=t")
+        with self.patch():
+            ask(read_also=[flip])  # an ancestor of the owner folder, in other letters
+            ask(read_also=[os.path.expanduser("~/.CLAUDE")])
+            out = os.path.join(self.tmp.name, "out")
+            os.symlink(gdir, out)  # home through a link to its own folder: the link can be moved later
+            ask(home=out)
+            link = os.path.join(gdir, "home")
+            os.symlink(relay.HERE, link)  # a link to the relay code
+            ask(home=link)
+            ask()
+            os.remove(link)
+            os.symlink(relay.HERE, os.path.join(self.tmp.name, "agents", "bob", "home"))
+            relay.contact_gate_ask("bob | 972501234567 | note=t")  # a person agent too
+            self.assertEqual((len(self.notes), self.calls), (6, []))
+
 if __name__ == "__main__":
     unittest.main()
