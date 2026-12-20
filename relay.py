@@ -1167,7 +1167,9 @@ _REACT_OK = {e.replace("\ufe0f", ""): e for e in REACT_EMOJI}
 
 def _emoji_base(c):
     o = ord(c)
-    return o in (0xA9, 0xAE) or (o >= 0x2000 and unicodedata.category(c) == "So")
+    if 0x2800 <= o <= 0x28FF:
+        return False  # braille: U+2800 is an invisible blank
+    return o in (0xA9, 0xAE, 0x2139) or (o >= 0x2000 and unicodedata.category(c) == "So")
 
 
 def one_emoji(s):
@@ -1193,7 +1195,8 @@ def one_emoji(s):
             return None
         for c in part[1:]:
             o = ord(c)
-            if not (o == 0xFE0F or 0x1F3FB <= o <= 0x1F3FF or 0xE0020 <= o <= 0xE007F or o == 0x20E3):
+            tag = 0xE0020 <= o <= 0xE007F and part[0] == "\U0001F3F4"  # tags only in 🏴 subdivision flags
+            if not (o == 0xFE0F or 0x1F3FB <= o <= 0x1F3FF or tag or o == 0x20E3):
                 return None
     return s
 REACT_RE = re.compile(r"^\s*@@REACT\s*:?\s*(.*)$")
@@ -1713,8 +1716,9 @@ def owner_turn(msg_id, text, media_type, batch=None):
     head += f"{CFG['owner']['name']} SAYS:\n" if head else ""
     head = (NIGHT_TURN if night else "") + (CUT_NOTE if cut else "") + head  # never inside the owner's own words (daylog, main log)
     answer, emoji = take_react(apply_fixes(OWNER, ask_owner_claude(head + text)))
-    if not emoji and threads_on and take_thread_markers(take_drafts(answer)[0])[1]:  # what dispatch reads (review R2-1)
-        emoji = "👀"  # #232 (owner 19 Nov 12:37): work handed to a thread gets 👀 in code, never only by memory
+    if emoji not in REACT_EMOJI and threads_on and take_thread_markers(take_drafts(answer)[0])[1]:  # what dispatch reads (review R2-1)
+        emoji = "👀"  # #232 (owner 19 Nov 12:37): work handed to a thread gets 👀 in code, never only by memory;
+        # #395 review F1: a free emoji (🔎, ⏳) on a hand-off is replaced too, or the 👀->✅ swap never comes
     pick_react(OWNER, emoji)
     coordinator_send(answer, text, voice=voice, refs=refs)
     if news and not night:

@@ -93,6 +93,12 @@ class ContextEmojiTests(unittest.TestCase):
             self.calls.clear()
             self.owner("@@REACT: 👍\n@@TO #3: he says yes", "yes")  # an emoji it picked wins
             self.assertEqual(self.reacts(), ["👍"])
+            self.calls.clear()  # #395 review F1: a free emoji on a hand-off becomes 👀, so the ✅ swap still comes
+            self.owner("@@REACT: ⏳\n@@TO #3: he says yes", "yes")
+            self.assertEqual(self.reacts(), ["👀"])
+            self.calls.clear()
+            self.owner("@@REACT: ☕\nLogged.", "coffee")  # no hand-off: the free emoji stays
+            self.assertEqual(self.reacts(), ["☕"])
             self.calls.clear()
             self.owner("Sure, 3 eggs.", "breakfast?")  # no hand-off: still no reaction
             self.assertEqual(self.reacts(), [])
