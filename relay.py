@@ -13,7 +13,7 @@ Owner commands for an agent named <n>:
 All user-specific values live in the config file. See SECURITY.md.
 """
 import base64, contextlib, csv, datetime, difflib, email.utils, fcntl, hashlib, json, os, queue, random, re, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading, time
-import ipaddress, socket, urllib.error, urllib.parse, urllib.request, uuid, wave
+import ipaddress, socket, unicodedata, urllib.error, urllib.parse, urllib.request, uuid, wave
 from collections import Counter, defaultdict, deque
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -1161,8 +1161,41 @@ def typing_while(chat, stop):
         pass
 
 
-REACT_EMOJI = "👀 🔍 ✅ 👍 ❤️ 😂 🤣 🙏 🎉 😊 😍 🥰 🔥 👏 💪 🤗 😅 🙌 ✨ 👌 💯 😮 🫶".split()
+REACT_EMOJI = "👀 🔍 ✅ 👍 ❤️ 😂 🤣 🙏 🎉 😊 😍 🥰 🔥 👏 💪 🤗 😅 🙌 ✨ 👌 💯 😮 🫶".split()  # canonical forms only
 _REACT_OK = {e.replace("\ufe0f", ""): e for e in REACT_EMOJI}
+
+
+def _emoji_base(c):
+    o = ord(c)
+    return o in (0xA9, 0xAE) or (o >= 0x2000 and unicodedata.category(c) == "So")
+
+
+def one_emoji(s):
+    """#395 (Daniel, 20 Dec 2026): any ONE emoji may be a reaction, not only REACT_EMOJI (☕ and 😋 were
+    dropped without a word). One grapheme: a flag (2 regional indicators), a keycap, or pictographs joined
+    by ZWJ, each with optional VS16, skin tone or tag chars. Returns the emoji or None (text, 2 emoji).
+    ponytail: base = 'So' symbol >= U+2000 (stdlib has no Extended_Pictographic); a rare non-emoji
+    symbol slips through, and WhatsApp just shows it."""
+    s = (s or "").strip()
+    if not s or len(s) > 16:
+        return None
+    if s.replace("\ufe0f", "") in _REACT_OK:
+        return _REACT_OK[s.replace("\ufe0f", "")]  # ❤ -> ❤️, so WhatsApp shows the emoji, not text
+    cps = [ord(c) for c in s]
+    if len(cps) == 2 and all(0x1F1E6 <= o <= 0x1F1FF for o in cps):
+        return s  # flag
+    if any(0x1F1E6 <= o <= 0x1F1FF for o in cps):
+        return None  # a lone or odd regional indicator is a letter, not a flag
+    if s[0] in "#*0123456789":
+        return s if s[1:] in ("\u20e3", "\ufe0f\u20e3") else None  # keycap
+    for part in s.split("\u200d"):
+        if not part or not _emoji_base(part[0]):
+            return None
+        for c in part[1:]:
+            o = ord(c)
+            if not (o == 0xFE0F or 0x1F3FB <= o <= 0x1F3FF or 0xE0020 <= o <= 0xE007F or o == 0x20E3):
+                return None
+    return s
 REACT_RE = re.compile(r"^\s*@@REACT\s*:?\s*(.*)$")
 _react = threading.local()  # the reaction the answer picked, for the with_feedback running in this thread
 
@@ -1193,7 +1226,7 @@ def react_prompt(cfg):
     return ("\nREACTION: a reaction is part of how you talk, not a receipt. Read and understand the message "
             "first. Most messages get none: a quick question just gets the answer; when the person is upset, "
             "words matter more than an emoji. React only when a person would, with a line '@@REACT: <emoji>' "
-            "(ONE emoji; it lands on their message just before your answer): 👀 or 🔍 = I'm looking into it, "
+            "(ONE emoji, any that fits, e.g. ☕ for coffee; it lands on their message just before your answer): 👀 or 🔍 = I'm looking into it, "
             "not done yet (e.g. you handed it on); 👍 = got your answer or correction; ✅ = the thing you asked "
             "for is actually done AND checked, never when you only got it or started; the text says what done "
             "covers (✅ on 'prepare the complaint' = the draft is ready, not that it was filed); normal chat, "
@@ -1204,12 +1237,15 @@ def react_prompt(cfg):
 
 def take_react(text):
     """'@@REACT: <emoji>' lines -> (rest of the text, emoji or None). Lines are always removed;
-    only an emoji from REACT_EMOJI counts, anything else is ignored."""
+    any single emoji counts (one_emoji); anything else is dropped with a log line, never silently."""
     keep, emoji = [], None
     for line in (text or "").splitlines():
         m = REACT_RE.match(line)
         if m:
-            emoji = emoji or _REACT_OK.get(m.group(1).strip().replace("\ufe0f", ""))
+            got = one_emoji(m.group(1))
+            if not got:
+                print(f"@@REACT dropped, not one emoji: {m.group(1).strip()[:40]!r}", flush=True)
+            emoji = emoji or got
         else:
             keep.append(line)
     return "\n".join(keep).strip(), emoji
