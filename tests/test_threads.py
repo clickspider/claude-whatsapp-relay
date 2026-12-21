@@ -86,6 +86,56 @@ class ThreadTests(unittest.TestCase):
         relay.take_thread_markers("@@TO #3: fix this:\n1. a\n\nDone.", moved)
         self.assertEqual(moved, [])
 
+    def test_loose_marker_last(self):
+        # #408, 21 Dec 2026: the note was the LAST thing in the answer, so its list went to the owner
+        he = "נכון, וזה נכנס לתוכנית."
+        joins = [
+            (f"{he}\n\n@@DECISION [x]: א\n\n@@TO #406: עוד תוספת (22:30), כל לקוח בא עם חוקים משלו.\n1. קוד אחד\n2. דוגמה | effort=high", 2),
+            ("Good moment for it.\n\n@@TO #406: שתי בדיקות, בלי שליחות.\nחלק א: ביקורת (v8).\n1. אל תגן\n2. בדוק", 3),  # 21:53
+            (f"@@REACT: 👀\n{he}\n\n@@TO #392: ביקורת מלאה.\nגבולות:\n1. ענף חדש\nשלב 1:\n1. מפתח זר", 4),  # 21:57
+            (f"{he}\n\n@@THREAD: דירה | למצוא דירה.\n1. מחירים\n2. אזור", 2),
+            ("@@TO #385: New rules from the group.\n1. a\n2. b\nAdd these.\n\n@@SKIP", 3)]  # 19 Dec: nothing for the owner
+        for t, k in joins:
+            moved = []
+            rest, notes = relay.take_thread_markers(t, moved)
+            self.assertEqual((moved, len(notes[0][2].splitlines())), ([(0, k)], k + 1), t)
+            self.assertNotIn("\n1. ", rest)
+        stays = [f"{he}\n\n@@TO #5: done.\n1. ההשוואה מוכנה\n2. ב",  # other script
+                 f"{he}\n\n@@TO #5: סגור.\nרשמתי את האימון.",  # no list: may be the owner's line
+                 f"{he}\n\n@@TO #5: סגור.\n\n1. א\n2. ב",  # a blank line ends the note
+                 f"{he}\n\n@@TO #5: סגור.\nרשמתי.\n1. א\n\nעוד משהו?",  # owner text after: only line 1 counts
+                 "@@TO #5: סגור.\n1. א\n2. ב",  # all the owner gets
+                 "@@DECISION [x]: א\n@@TO #5: סגור.\n1. א",  # a marker line is no owner text
+                 "@@TO #4: א\n\n@@TO #5: סגור.\n1. א"]  # nor is another note
+        for t in stays:
+            moved = []
+            rest, _ = relay.take_thread_markers(t, moved)
+            self.assertEqual(moved, [], t)
+            self.assertIn(t.splitlines()[-1], rest)
+
+    def test_loose_marker_last_owner_line(self):
+        with mock.patch.object(relay, "thread_dispatch", return_value="Sent") as td, \
+                mock.patch.object(relay, "main_log") as log, mock.patch.object(relay, "mark_sending"):
+            relay.coordinator_send("Yes, it goes in.\n\n@@TO #406: One more.\n1. a\n2. b", "hi")
+            relay.coordinator_send("@@TO #385: New rules.\n1. a\n2. b\n\n@@SKIP", "hi")
+            relay.coordinator_send("@@TO #385: fine.\n\n@@SKIP", "hi")
+        self.assertEqual(self.sent, ["Yes, it goes in.\n(2 lines went to #406)", "(2 lines went to #385)"])
+        self.assertEqual([c.args[0][2] for c in td.call_args_list], ["One more.\n1. a\n2. b", "New rules.\n1. a\n2. b", "fine."])
+        self.assertNotIn("@@SKIP", str(log.call_args_list))
+        self.assertEqual(relay.last_sent("Yes.\n\n@@TO #406: One more.\n1. a"), "Yes.")
+        self.assertEqual(relay.last_sent("@@TO #385: New.\n1. a\n\n@@SKIP"), "")
+        self.sent.clear()
+        relay.CFG["threads"]["enabled"] = False
+        with mock.patch.object(relay, "mark_sending"):
+            relay.coordinator_send("Hi.\n@@SKIP", "hi")
+        self.assertEqual(self.sent, ["Hi."])
+        self.sent.clear()
+        relay.CFG["threads"]["enabled"] = True
+        with mock.patch.object(relay, "thread_dispatch", return_value="(No thread #99.)"), \
+                mock.patch.object(relay, "main_log"), mock.patch.object(relay, "mark_sending"):
+            relay.coordinator_send("Yes.\n\n@@TO #99: One more.\n1. a\n2. b", "hi")
+        self.assertEqual(self.sent, ["Yes.\n(No thread #99.)\n1. a\n2. b"])
+
     def test_loose_marker_owner_line(self):
         with mock.patch.object(relay, "thread_dispatch", return_value="Sent to #336"), \
                 mock.patch.object(relay, "main_log"), mock.patch.object(relay, "mark_sending"):

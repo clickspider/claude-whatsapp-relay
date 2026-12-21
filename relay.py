@@ -1816,7 +1816,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
     newest owner message it answers (Instinct round 4, O2)."""
     qm = re.search(r"^\s*@@QUOTE\s*:?\s*(.*)$", answer, re.M)
     quote = pick_quote(OWNER, qm.group(1) if qm else None, refs, auto_last=len(refs or {}) > 1)
-    answer = re.sub(r"^\s*@@(QUOTE|SKIP)\s*:?.*$\n?", "", answer, flags=re.M).strip()
+    answer = re.sub(r"^\s*@@QUOTE\s*:?.*$\n?", "", answer, flags=re.M).strip()
     mark_sending(*[mid for mid, _, _ in (refs or {}).values()])
     track = track or next((mid for mid, _, _ in reversed(list((refs or {}).values())) if mid in _inflight), None)
     answer, drafts = take_drafts(answer)
@@ -1839,7 +1839,8 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
             quote = (mid, OWNER if OWN[0] else own_jid(), d)
     if CFG["threads"]["enabled"]:
         moved = []
-        answer, notes = take_thread_markers(answer, moved)
+        answer, notes = take_thread_markers(answer, moved)  # reads a @@SKIP (loose_join)
+        answer = SKIP_RE.sub("", answer).strip()
         main_log(CFG["owner"]["name"].upper(), text)
         answer = take_decisions("coordinator", answer)
         main_log("COORDINATOR", answer)
@@ -1848,6 +1849,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
             "\n".join(notes[i][2].splitlines()[-k:]) if acks[i].startswith("(")  # not delivered: the owner keeps them
             else f"({k} line{'s' * (k > 1)} went to " + (f"#{notes[i][1]})" if notes[i][0] == "to" else f"the new thread '{notes[i][1]}')")
             for i, k in moved if k]).strip()
+    answer = SKIP_RE.sub("", answer).strip()  # threads off
     if answer:
         send_voice(OWNER, answer) if voice else send_text(OWNER, answer, quote=quote)
     if track == "digest":
@@ -2046,20 +2048,27 @@ HEB_RE = re.compile(r"[\u0590-\u05FF]")
 LIST_ITEM_RE = re.compile(r"[\s\u200e\u200f\u202a-\u202e]*(\d+[.)]|[-\u2022*])\s")  # RTL marks before "1."
 
 
-def loose_join(note, after):
+def loose_join(note, after, before=()):
     """#368 (15 Dec 2026): note lines right under a one-line marker (no ':') leaked to the owner; on 6 Nov
     the owner's line under one was swallowed. They join the note only when the first one is a list item or
     ends in ':', is in the note's script (owner text is Hebrew, notes mostly not), and the owner still gets
     text after the block. Scored 7/7 leaks, 0/13 owner texts on the 15 Nov-15 Dec cases.
+    #408 (21 Dec 2026): a note as the LAST thing still leaked. Owner text `before` the marker, or a @@SKIP after
+    the block (nothing is meant for the owner), counts too; then a list anywhere in the block is enough.
     ponytail: a Hebrew note with a Hebrew owner list right under it is still swallowed; the owner then
     sees '(N lines went to ...)', so it is never silent."""
     nxt = after[0] if after else ""
     if not nxt.strip() or nxt.lstrip().startswith("@@") or bool(HEB_RE.search(note)) != bool(HEB_RE.search(nxt)):
         return False
-    if not (LIST_ITEM_RE.match(nxt) or nxt.rstrip().endswith(":")):
-        return False
     end = next((k for k, x in enumerate(after) if not x.strip() or x.lstrip().startswith("@@")), len(after))
-    return any(x.strip() and not x.lstrip().startswith("@@") for x in after[end:])
+    owner = lambda part: any(x.strip() and not x.lstrip().startswith("@@") for x in part)
+    if owner(after[end:]):
+        block = after[:1]
+    elif owner(before) or any(SKIP_RE.match(x) for x in after[end:]):
+        block = after[:end]
+    else:
+        return False  # the block may be all the owner gets
+    return any(LIST_ITEM_RE.match(x) or x.rstrip().endswith(":") for x in block)
 
 
 def take_thread_markers(text, moved=None):
@@ -2080,12 +2089,12 @@ def take_thread_markers(text, moved=None):
             title, _, brief = m.group(2).partition("|")
             out.append(("new", title.strip()[:60], brief.strip()))
             in_note = line.rstrip().endswith(":")  # else one line: the owner's text right after it stays his
-            loose = not in_note and loose_join(brief, lines[i + 1:])
+            loose = not in_note and loose_join(brief, lines[i + 1:], keep)
         elif m and m.group(1) == "TO" and re.match(r"#?(\d+)\s*:?\s*(.*)$", m.group(2), re.S):
             n, note = re.match(r"#?(\d+)\s*:?\s*(.*)$", m.group(2), re.S).groups()
             out.append(("to", n, note.strip()))
             in_note = line.rstrip().endswith(":")
-            loose = not in_note and loose_join(note, lines[i + 1:])
+            loose = not in_note and loose_join(note, lines[i + 1:], keep)
         else:
             keep.append(line)
         if loose:
@@ -2641,9 +2650,9 @@ def finished_items(news):
 def last_sent(answer):
     """The part of a coordinator answer that goes out LAST (coordinator_send: drafts first, markers and @@TO
     blocks never reach the owner): what the restart receipt must find."""
-    rest, drafts = take_drafts(SKIP_RE.sub("", answer))
+    rest, drafts = take_drafts(answer)
     rest = take_thread_markers(rest)[0] if CFG["threads"]["enabled"] else rest
-    return rest.strip() or (drafts[-1] if drafts else "")
+    return SKIP_RE.sub("", rest).strip() or (drafts[-1] if drafts else "")
 
 
 def mark_delivered(t0, news):
