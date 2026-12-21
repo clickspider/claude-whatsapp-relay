@@ -296,7 +296,7 @@ effort_default = ""
 effort_high = "high"
 effort_high_words = []
 # Model per thread (empty = every thread on the CLI default). name = "claude --model value" ("" = the
-# CLI default). The coordinator may add "| model=fable" to a brief; else sonnet when the effort is low,
+# CLI default). The coordinator may add "| model=sonnet" to a brief; else sonnet when the effort is low,
 # else opus. A thread with high effort or a word above never runs on sonnet. Haiku is refused.
 # Check the values once: claude -p --model <value> "reply ok".
 # Keep it ONE line: the coordinator may then propose a new id from WhatsApp ('@@CONFIG: relay |

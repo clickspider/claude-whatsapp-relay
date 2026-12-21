@@ -423,6 +423,14 @@ class ThreadTests(unittest.TestCase):
         relay.thread_dispatch(("new", "draft", "x | model=sonnet | effort=medium"), "x")  # #407: sonnet at medium
         db = relay.threads_db()
         self.assertEqual([db[k]["model"] for k in "124"], ["opus", "opus", "sonnet"])
+        relay.thread_dispatch(("new", "f", "x | model=sonnet | effort=xhigh"), "x")
+        relay.thread_dispatch(("to", "4", "stuck | effort=xhigh"), "x")
+        self.assertEqual(relay.threads_db()["5"]["model"], "opus")
+        self.assertIn("effort=xhigh]", relay.thread_list().splitlines()[3])  # the coordinator sees it was tried
+        relay.thread_dispatch(("to", "5", "go | model=fable | effort=high"), "x")
+        relay.thread_dispatch(("to", "4", "solved | model=opus | effort=high"), "x")
+        db = relay.threads_db()
+        self.assertEqual([(db[k]["model"], db[k]["effort"]) for k in "54"], [("fable", "high"), ("opus", "high")])
         self.assertIn("effort=xhigh", relay.MODEL_RULES)
         self.assertIn("fable = only when the owner asks", relay.MODEL_RULES)
         with mock.patch.object(relay, "run_claude", return_value=R("ok\n@@STATE: review")) as rc:

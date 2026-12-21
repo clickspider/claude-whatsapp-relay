@@ -2036,7 +2036,8 @@ def threads_db(n=None, **change):
 
 def thread_list(closed=False):
     return "\n".join(f"#{k} {t['title']} [{t['state']}{', topic=' + t['topic'] if t.get('topic') else ''}"
-                     f"{', model=' + t['model'] if t.get('model') not in (None, '', 'opus') else ''}] "
+                     f"{', model=' + t['model'] if t.get('model') not in (None, '', 'opus') else ''}"
+                     f"{', effort=' + t['effort'] if t.get('effort') in ('high', 'xhigh', 'max') else ''}] "
                      f"{t.get('last', '')}".rstrip()
                      for k, t in threads_db().items() if closed or t["state"] != "closed")
 
@@ -2288,13 +2289,14 @@ MODEL_RE = re.compile(r"(?:^|\|)\s*model\s*=\s*(\w+)\b", re.I | re.M)  # a tag, 
 MODEL_NAMES = ("opus", "sonnet", "fable")
 MODEL_RULES = (
     "Each thread also runs on a model: add ' | model=<opus|sonnet|fable>' to the brief "
-    "('@@TO #<n>: model=sonnet' changes it). opus = the default: coding, analysis, design and anything "
-    "where a mistake is costly; sonnet = everyday, well-defined threads (research, drafts, lookups with some "
-    "judgement) at medium effort; fable = only when the owner asks for it. No tag = opus (sonnet when the "
-    "effort is low); medium is the default effort. Work where a mistake is costly never runs below opus. Haiku "
-    "is never a thread model. A thread stuck twice at effort high: '@@TO #<n>: effort=xhigh' (it stays on "
-    "opus); stuck again at xhigh: offer the owner fable, and only his yes sends '@@TO #<n>: model=fable'; once "
-    "it is solved, end your next real note to it with ' | model=opus | effort=high'. ")
+    "('@@TO #<n>: model=sonnet | effort=medium' changes it). opus = the default: coding, analysis, design "
+    "and anything where a mistake is costly; sonnet = everyday, well-defined threads at medium effort; "
+    "fable = only when the owner asks for it. No tag = opus (sonnet when the effort is low). Work where a "
+    "mistake is costly never runs below opus: the relay itself lifts sonnet to opus at effort high or above, "
+    "or on a costly word. Haiku is never a thread model. A thread stuck twice at effort high: "
+    "'@@TO #<n>: effort=xhigh' (it stays on opus); stuck again at xhigh: offer the owner fable, and only the "
+    "owner's yes sends '@@TO #<n>: model=fable | effort=high'; once it is solved, end your next real note to "
+    "it with ' | model=opus | effort=high'. ")
 
 
 def take_model(text):
