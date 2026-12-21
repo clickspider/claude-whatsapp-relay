@@ -87,6 +87,30 @@ class InstinctFixes(unittest.TestCase):
             relay.deliver("1@s.whatsapp.net", a, "@@SKIP", False)
         st.assert_not_called()
 
+    def test_agent_skip_keeps_the_private_note(self):
+        # #408: the @@OWNER line under a @@SKIP was lost (21 and 25 Nov 2026); a second plain line reached the contact
+        a = {"name": "alex", "trust": "auto", "checkins": False, "images": True, "videos": False, "files": False,
+             "gifs": False, "mentions": False, "ask_contact": False}
+        late = "not sent (it came after a @@SKIP): "
+        cases = [("@@SKIP\n@@OWNER: she stopped", [], ["she stopped"]),
+                 ("@@SKIP\n\n@@OWNER: she stopped\nsince May", [], ["she stopped\nsince May"]),
+                 ("@@OWNER: she stopped\n@@SKIP", [], ["she stopped"]),
+                 ("@@SKIP\nOnly a heart.\nNo reply needed.", [], [late + "Only a heart.\nNo reply needed."]),
+                 ("\u00a0@@SKIP\nOnly a heart.", [], [late + "Only a heart."]),
+                 ("@@SKIP\n@@IMAGE: a.jpg | hi", [], [late + "a.jpg | hi"]),
+                 ("Hi there.\n@@SKIP", ["Hi there."], []),
+                 ("Hi there.\n\n@@SKIP\nOnly a heart.", ["Hi there."], [late + "Only a heart."]),
+                 ("Hi there.\n@@OWNER: x", ["Hi there."], ["x"])]
+        for out, sent, notes in cases:
+            with mock.patch.object(relay, "apply_fixes", lambda c, o: o), mock.patch.object(relay, "pick_react"), \
+                    mock.patch.object(relay, "log_thread"), mock.patch.object(relay, "pick_quote", return_value=None), \
+                    mock.patch.object(relay, "send_agent_image") as si, \
+                    mock.patch.object(relay, "agent_note") as an, mock.patch.object(relay, "send_text") as st:
+                relay.deliver("1@s.whatsapp.net", a, out, False)
+            self.assertEqual([c.args[1] for c in st.call_args_list], sent, out)
+            self.assertEqual([c.args[1] for c in an.call_args_list], notes, out)
+            si.assert_not_called()
+
     # 4/6/8: prompt lines
     def test_prompt_lines(self):
         p = relay.owner_system(relay.CFG)

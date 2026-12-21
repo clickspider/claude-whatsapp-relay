@@ -1728,9 +1728,8 @@ def owner_turn(msg_id, text, media_type, batch=None):
 
 
 SKIP_RE = re.compile(r"^\s*@@SKIP\s*:?.*$\n?", re.M)  # 'nothing to send': never sent as text
-# The owner chat only: exactly one line. SKIP_RE also eats the line under a bare @@SKIP; deliver() (contacts)
-# relies on that, so an agent's own words after it never reach the contact (#408 review F2, R2-1).
-SKIP_LINE_RE = re.compile(r"^[ \t]*@@SKIP.*$\n?", re.M)
+# Exactly one line; SKIP_RE also eats the line under a bare @@SKIP (#408 review F2).
+SKIP_LINE_RE = re.compile(r"^[^\S\n]*@@SKIP.*$\n?", re.M)
 DRAFT_RE = re.compile(r"^\s*@@DRAFT\s*:?[ \t]*\n(.*?)\n\s*@@END\s*$\n?", re.M | re.S)
 
 
@@ -3979,6 +3978,24 @@ def parse(out):
     return "\n".join(body).strip(), marks
 
 
+def parse_skip(out):
+    """parse() for an answer that may hold a @@SKIP. #408: SKIP_RE ate an @@OWNER line right under it (21 and
+    25 Nov 2026), and a second line under it went to the contact. Private markers under a @@SKIP count; words and
+    files under it never go to the contact, they become a note to the owner side."""
+    skip = SKIP_LINE_RE.search(out)
+    body, m = parse(SKIP_LINE_RE.sub("", out).strip())
+    if skip:
+        said, before = parse(out[:skip.start()])
+        late = [body[len(said):].strip()]  # body = the lines before the @@SKIP, then those after it
+        for k in ("IMAGE", "VIDEO", "FILE"):
+            late += m[k][len(before[k]):]
+        m.update({k: before[k] for k in ("IMAGE", "VIDEO", "FILE", "GIF", "STICKER")})
+        if any(late):
+            m["NOTE"].append("not sent (it came after a @@SKIP): " + " | ".join(x for x in late if x))
+        body = said
+    return body, m
+
+
 NON_LATIN_RE = re.compile(r"[Ѐ-ӿ֐-׿؀-ۿ]")  # Cyrillic, Hebrew, Arabic
 URL_RE = re.compile(r"\S*://\S+|www\.\S+")
 
@@ -4151,8 +4168,7 @@ def deliver(jid, a, out, dry, allow_hold=True, refs=None, hold=False, state=None
             agent_note(a["name"], "A @@BOOK line outside the lead's own turn was cut from the message; nothing "
                                   "was booked.", dry)
     out, emoji = take_react(apply_fixes(OWNER if dry else jid, out))
-    out = SKIP_RE.sub("", out).strip()
-    body, m = parse(out)
+    body, m = parse_skip(out)
     body, cut = split_report(body)
     m["NOTE"] += [f"held back from the chat (a work report in the message text): {p}" for p in cut]
     name, owner = a["name"], CFG["owner"]["name"]

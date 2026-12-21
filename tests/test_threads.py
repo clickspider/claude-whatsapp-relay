@@ -128,7 +128,6 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual([c.args[0][2] for c in td.call_args_list], ["One more.\n1. a\n2. b", "New rules.\n1. a\n2. b", "fine."])
         self.assertNotIn("@@SKIP", str(log.call_args_list))
         self.assertEqual(relay.last_sent("@@SKIP\nOwner line."), "Owner line.")  # review F2
-        self.assertEqual(relay.SKIP_RE.sub("", "@@SKIP\nHe only sent a heart."), "")  # contacts: unchanged (review R2-1)
         self.assertEqual(relay.last_sent("Yes.\n\n@@TO #406: One more.\n1. a"), "Yes.")
         self.assertEqual(relay.last_sent("@@TO #385: New.\n1. a\n\n@@SKIP"), "")
         self.sent.clear()
