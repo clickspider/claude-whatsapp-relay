@@ -214,3 +214,131 @@ class ConfigGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MODELS = '''
+[threads]
+enabled = true
+# ids checked by hand
+models = { opus = "claude-opus-5-5[1m]", sonnet = "sonnet[1m]", fable = "claude-fable-5-2[1m]" }
+
+[[agent]]
+name = "bob"
+jid = "972501234567@s.whatsapp.net"
+live = true
+'''
+
+
+class RelayModelGate(unittest.TestCase):
+    """#407: '@@CONFIG: relay | models.opus=<id>' -> a live test call, the exact line + poll; Apply writes only that."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conf = write_cfg(self.tmp.name, MODELS)
+        os.makedirs(os.path.join(self.tmp.name, "agents", "bob"))
+        open(os.path.join(self.tmp.name, "agents", "bob", "RULES.md"), "w").close()
+        self.cfg = relay.load_config(self.conf)
+        self.cfg["paths"]["state_dir"] = self.tmp.name
+        self.sent, self.calls, self.notes, self.turns, self.tested = [], [], [], [], []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def patch(self, ok=True):
+        p = ConfigGate.patch(self)
+        p.kw["model_test"] = lambda m: self.tested.append(m) or (("", "claude-opus-5-6") if ok
+                                                                  else (f"the test call on {m} did not answer", ""))
+        return p
+
+    def models(self):
+        with open(self.conf, "rb") as h:
+            return tomllib.load(h)["threads"]["models"]
+
+    def test_apply_changes_only_the_opus_id(self):
+        before = open(self.conf).read()
+        with self.patch():
+            relay.config_gate_ask("relay | models.opus=claude-opus-5-6[1m] | note=new opus")
+            self.assertEqual(self.tested, ["claude-opus-5-6[1m]"])
+            self.assertIn('+models = { opus = "claude-opus-5-6[1m]"', self.sent[0])
+            self.assertIn('-models = { opus = "claude-opus-5-5[1m]"', self.sent[0])
+            self.assertIn("claude-opus-5-6[1m] answered as: claude-opus-5-6", self.sent[0])
+            self.assertEqual(open(self.conf).read(), before)  # the ask alone changes nothing
+            self.assertEqual(self.calls[-1][1]["options"], ["Apply", "Don't apply"])
+            relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Apply")
+        self.assertEqual(self.models(), {"opus": "claude-opus-5-6[1m]", "sonnet": "sonnet[1m]",
+                                         "fable": "claude-fable-5-2[1m]"})
+        self.assertIn("Changed the thread models", self.sent[1])
+        self.assertEqual(open(self.conf + ".bak").read(), before)
+        self.assertEqual(relay.validate(relay.load_config(self.conf))[0], [])
+        self.assertIn("# ids checked by hand", open(self.conf).read())
+
+    def test_dont_apply_changes_nothing(self):
+        before = open(self.conf).read()
+        with self.patch():
+            relay.config_gate_ask("relay | models.opus=claude-opus-5-6[1m]")
+            relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Don't apply")
+        self.assertEqual(open(self.conf).read(), before)
+
+    def test_failed_test_call_means_no_poll(self):
+        with self.patch(ok=False):
+            relay.config_gate_ask("relay | models.opus=claude-opus-9-9")
+        self.assertEqual((self.sent, self.calls), ([], []))
+        self.assertIn("did not answer", self.notes[0])
+
+    def test_refused_without_test_call_or_poll(self):
+        bad = ["relay | owner.jid=1", "relay | models.haiku=claude-haiku-5-5", "relay | models.opus=claude-sonnet-5-6",
+               'relay | models.opus=claude-opus-5-6" , x = "y', "relay | models.opus=opus; rm -rf",
+               "relay | paths.claude=/bin/sh", "relay | note=only a note", "relay | models.opus=claude-opus-5-5[1m]",
+               "relay | live=true"]
+        with self.patch():
+            for line in bad:
+                relay.config_gate_ask(line)
+        self.assertEqual((self.sent, self.calls, self.tested), ([], [], []))
+        self.assertEqual(len(self.notes), len(bad))
+        self.assertIn("already has these values", self.notes[7])
+
+    def test_hand_edit_after_the_ask_wins(self):
+        with self.patch():
+            relay.config_gate_ask("relay | models.opus=claude-opus-5-6[1m]")
+            text = open(self.conf).read().replace("claude-opus-5-5[1m]", "claude-opus-5-7[1m]")
+            open(self.conf, "w").write(text)
+            relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Apply")
+        self.assertEqual(self.models()["opus"], "claude-opus-5-7[1m]")
+        self.assertIn("changed after you saw them", self.sent[1])
+
+    def test_table_form_is_a_hand_edit(self):
+        text = open(self.conf).read()
+        self.assertIn("models = {", text)
+        with open(self.conf, "w") as h:
+            h.write(text.replace(
+                'models = { opus = "claude-opus-5-5[1m]", sonnet = "sonnet[1m]", fable = "claude-fable-5-2[1m]" }',
+                '[threads.models]\nopus = "claude-opus-5-5[1m]"'))
+        self.cfg = relay.load_config(self.conf)
+        self.cfg["paths"]["state_dir"] = self.tmp.name
+        with self.patch():
+            relay.config_gate_ask("relay | models.opus=claude-opus-5-6[1m]")
+        self.assertEqual(self.models(), {"opus": "claude-opus-5-5[1m]"})
+        self.assertEqual(self.calls, [])
+        self.assertIn("change it by hand", self.notes[0])
+
+    def test_model_test_reads_the_cli_json(self):
+        from unittest import mock
+        out = {"ok": '{"is_error":false,"result":"OK","modelUsage":{"claude-opus-5-6":{}}}',
+               "alias": '{"is_error":false,"result":"OK","modelUsage":{"claude-sonnet-5-6":{}}}',
+               "bad": '{"is_error":true,"result":"","modelUsage":{}}',
+               "other": '{"is_error":false,"result":"OK","modelUsage":{"claude-opus-5-5":{}}}'}
+        import subprocess
+        for key, model, want in (("ok", "claude-opus-5-6[1m]", ("", "claude-opus-5-6")),
+                                 ("alias", "sonnet[1m]", ("", "claude-sonnet-5-6")),
+                                 ("bad", "claude-opus-9-9", "did not answer"),
+                                 ("other", "claude-opus-5-6", "did not answer")):
+            run = lambda *a, **k: subprocess.CompletedProcess(a, 0, out[key] + "\n", "")
+            with Patch(CFG=self.cfg), mock.patch.object(relay.subprocess, "run", run):
+                got = relay.model_test(model)
+            self.assertEqual(got, want) if isinstance(want, tuple) else self.assertIn(want, got[0])
+
+    def test_alias_is_accepted(self):
+        with self.patch():
+            relay.config_gate_ask("relay | models.opus=opus[1m] | note=always the newest opus")
+            self.assertEqual(self.tested, ["opus[1m]"])
+            relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Apply")
+        self.assertEqual(self.models()["opus"], "opus[1m]")

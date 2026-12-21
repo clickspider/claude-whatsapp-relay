@@ -1960,6 +1960,9 @@ CONTACT_RULES = (
     "\nCONFIG: to change a setting of an agent that exists, never edit relay.config.toml either. Add one line "
     "'@@CONFIG: <agent> | key=value | ... | note=<why, one line>'. Keys: the @@CONTACT keys (images, videos, files, gifs = "
     "the agent may send pictures / videos / PDFs / GIFs, only files inside its own home folder, so copy them there first; mentions = real WhatsApp tags of its members; browser = read-only use of the owner's Comet for pages that block it). Never name, jid, tools, paths or the global sections: those stay the owner's hand edit. "
+    "One exception, the thread models: '@@CONFIG: relay | models.opus=<model id> | note=<why>' (also models.sonnet, "
+    "models.fable; an alias like opus[1m] follows the newest model by itself, a full id like claude-opus-5-6[1m] pins "
+    "one). The relay first runs one short test call on it and shows the owner which real model answered; no answer = no poll. "
     "The relay shows the owner the exact lines before and after and an 'Apply / Don't apply' poll; only that vote "
     "changes the file, and the relay restarts by itself. Do not ask in text too. A thread gives you the line."
     "\nPING: to nudge a lead who stopped mid-intro (a lead agent has no inbox), add one line "
@@ -3468,6 +3471,75 @@ def news_send(rec):
 CONFIG_APPLY, CONFIG_NO = "Apply", "Don't apply"
 AGENT_HEAD_RE = re.compile(r"^\s*\[\[\s*agent\s*\]\]\s*(#.*)?$")
 
+# ---------- relay model gate (#407, Daniel 21 Dec 2026 21:32: "a command here, in a poll, to edit the relay") ----------
+# '@@CONFIG: relay | models.opus=<model id> | note=<why>': the same Apply / Don't apply gate, for the three thread
+# model ids only (threads.models, in its one-line inline-table form). A live test call on the id comes before the
+# poll. Every other global key, path, tool, jid and secret stays the owner's hand edit.
+RELAY_KEYS = tuple(f"models.{n}" for n in MODEL_NAMES)
+MODEL_ID_RE = re.compile(r"(?:claude-)?(opus|sonnet|fable)(?:-\d{1,8}){0,3}(?:\[1m\])?")
+THREADS_HEAD_RE = re.compile(r"^\s*\[\s*threads\s*\]\s*(#.*)?$")
+MODELS_LINE_RE = re.compile(r"^\s*models\s*=\s*\{[^{}]*\}\s*(#.*)?$")
+MODEL_TEST_SECONDS = 120
+
+
+def relay_now(changes, text):
+    """config_now for target 'relay': (errors, None, the current values of these keys in text)."""
+    if not isinstance(changes, dict):
+        return ["the stored proposal is broken"], None, {}
+    err = [f"'{k}' is not allowed for relay (keys: {', '.join(RELAY_KEYS)}; the rest is a hand edit)"
+           for k in changes if k not in RELAY_KEYS]
+    for k, v in changes.items():
+        m = MODEL_ID_RE.fullmatch(v) if isinstance(v, str) else None
+        if k in RELAY_KEYS and not (m and m.group(1) == k[7:]):
+            err.append(f"{k} must be a {k[7:]} model id, e.g. claude-{k[7:]}-5-6[1m]")
+    if not changes:
+        err.append("give at least one key=value")
+    ms = tomllib.loads(text).get("threads", {}).get("models", {})
+    return err, None, {k: ms.get(k[7:]) if isinstance(ms, dict) else None for k in changes}
+
+
+def relay_edit(text, changes, stamp):
+    """The config text with the one 'models = { ... }' line under [threads] made again with these ids.
+    ValueError when that line is not clear (a [threads.models] table, a multi-line one): then it is a hand edit."""
+    lines, inside, hit = text.split("\n"), False, []
+    for j, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            inside = bool(THREADS_HEAD_RE.match(line))
+        elif inside and re.match(r"^\s*models\s*=", line):
+            hit.append(j)
+    if len(hit) != 1 or not MODELS_LINE_RE.match(lines[hit[0]]):
+        raise ValueError("threads.models is not one 'models = { ... }' line under [threads]; change it by hand")
+    ms = dict(tomllib.loads(text)["threads"]["models"], **{k[7:]: v for k, v in changes.items()})
+    tag = f"  # {gate_note(stamp)}" if gate_note(stamp) else ""
+    lines[hit[0]] = "models = { " + ", ".join(f"{k} = {toml_val(v)}" for k, v in ms.items()) + " }" + tag
+    return "\n".join(lines)
+
+
+def relay_check(text, new_text, changes):
+    """[] when new_text parses to exactly text with only these thread model ids set."""
+    old, new = tomllib.loads(text), tomllib.loads(new_text)
+    old.setdefault("threads", {}).setdefault("models", {}).update({k[7:]: v for k, v in changes.items()})
+    return [] if new == old else ["the new config would change more than these keys"]
+
+
+def model_test(model):
+    """(why not, "") or ("", the real model that answered): one tiny claude -p call on this id or alias (#407: no
+    poll for an id that does not work; the owner sees which model an alias like opus[1m] runs today).
+    No tools, no MCP, no settings, no session."""
+    try:
+        r = subprocess.run([CFG["paths"]["claude"], "-p", "--model", model, "--tools", "", "--strict-mcp-config",
+                            "--setting-sources", "", "--no-session-persistence", "--output-format", "json"],
+                           input="Reply with the word OK only.", capture_output=True, text=True,
+                           timeout=MODEL_TEST_SECONDS, cwd=CFG["paths"]["state_dir"])
+        d = json.loads(r.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, AttributeError) as e:
+        return f"the test call on {model} failed: {str(e)[:200]}", ""
+    base = model.removesuffix("[1m]")
+    used = [k for k in (d.get("modelUsage") or {}) if k == base or not base.startswith("claude-") and base in k]
+    if d.get("is_error") or "OK" not in str(d.get("result", "")).upper() or not used:
+        return f"the test call on {model} did not answer: {(r.stderr.strip() or str(d.get('result', '')))[:200]}", ""
+    return "", used[0]
+
 
 def config_edit(text, name, changes, stamp):
     """The config text with the changes made in the one [[agent]] block of that name: a key line there is
@@ -3511,6 +3583,10 @@ def parse_config(line):
     """'<agent> | key=value | ... | note=<why>' -> (agent, changes, note, errors)."""
     parts = [p.strip() for p in (line or "").split("|")]
     name = parts[0].lower()
+    if name == "relay":  # #407: the thread model ids; relay_now checks keys and values
+        kv = [(k.strip().lower(), v.strip()) for k, eq, v in (p.partition("=") for p in parts[1:]) if eq]
+        bad = [p for p in parts[1:] if p and "=" not in p]
+        return name, {k: v for k, v in kv if k != "note"}, dict(kv).get("note", ""), [f"'{p}' is not key=value" for p in bad]
     changes, note, err = parse_keys(parts[1:])
     return name, changes, note, err
 
@@ -3558,11 +3634,18 @@ def config_gate_ask(line):
     notes = []
     try:
         text = read(CFG["config_path"])
-        more, a, old = config_now(name, changes, CFG, text)
+        more, a, old = (relay_now(changes, text) if name == "relay" else config_now(name, changes, CFG, text))
         err += more
         if not err and old == changes:
             err.append(f"{name} already has these values")
-        if not err:
+        if not err and name == "relay":
+            new_text = relay_edit(text, changes, stamp)
+            err += relay_check(text, new_text, changes)
+            if not err:  # the live test last: only for a proposal that is fine otherwise
+                tests = {v: model_test(v) for v in dict.fromkeys(changes.values())}
+                err += [e for e, _ in tests.values() if e]
+                ran = "".join(f"\n{v} answered as: {real}" for v, (_, real) in tests.items())
+        elif not err:
             new_text = config_edit(text, name, changes, stamp)
             err += config_check(text, new_text, name, changes)
             notes = config_wakes(a, changes)
@@ -3578,7 +3661,9 @@ def config_gate_ask(line):
                     for x, t in notes)
     risk = ("\n\nbrowser = true: this agent uses YOUR Comet, where your accounts are logged in. The relay lets it "
             "open only the browser_sites and only look (no clicks or typing)." if changes.get("browser") is True else "")
-    send_text(OWNER, f"Change to relay.config.toml, agent {name}:\n\n" + "\n".join(diff) + first + risk)
+    what = "the thread models" if name == "relay" else f"agent {name}"
+    first += f"\n\nTest call just now:{ran}" if name == "relay" else ""
+    send_text(OWNER, f"Change to relay.config.toml, {what}:\n\n" + "\n".join(diff) + first + risk)
     question = f"Apply to {name}: " + ", ".join(f"{k} = {toml_val(v)}" for k, v in changes.items()) + "?"
     question = question if len(question) <= 250 else question[:236] + "… (see above)?"
     try:
@@ -3606,7 +3691,7 @@ def config_gate_apply(rec):
             with open(conf, encoding="utf-8") as h:  # one read: the checks and the edit see the same text (F4)
                 seen = os.fstat(h.fileno())
                 text = h.read()
-            err, a, now = config_now(name, changes, cur, text)
+            err, a, now = relay_now(changes, text) if name == "relay" else config_now(name, changes, cur, text)
         except Exception as e:
             return f"relay.config.toml does not load now, so nothing changed: {e}"
         if err:
@@ -3618,13 +3703,17 @@ def config_gate_apply(rec):
             return f"That proposal is older than {CONTACT_OK_HOURS} hours, so nothing changed. Ask me again."
         if now != rec.get("old"):
             return f"Nothing changed: these {name} lines changed after you saw them. Ask me again."
-        if digest(json.dumps(config_wakes(a, changes))) != rec.get("inbox"):
+        if digest(json.dumps(config_wakes(a, changes) if a else [])) != rec.get("inbox"):
             return "Nothing changed: the waiting inbox notes changed after you saw them. Ask me again."
         if validate(cur)[0]:
             return "Nothing changed: relay.config.toml has errors already. Run: python3 relay.py check"
         try:
-            new_text = config_edit(text, name, changes, str(rec.get("stamp", "")))
-            err = config_check(text, new_text, name, changes)
+            if name == "relay":
+                new_text = relay_edit(text, changes, str(rec.get("stamp", "")))
+                err = relay_check(text, new_text, changes)
+            else:
+                new_text = config_edit(text, name, changes, str(rec.get("stamp", "")))
+                err = config_check(text, new_text, name, changes)
         except (ValueError, tomllib.TOMLDecodeError) as e:
             err = [str(e)]
         if err:
@@ -3632,6 +3721,7 @@ def config_gate_apply(rec):
         why = config_swap(conf, seen, new_text, lambda new: [], rec, "applying")
     if why:
         return "Nothing changed: " + why
+    name = "the thread models" if name == "relay" else name
     return (f"Changed {name}. The relay restarts in a few seconds with it." if CFG["danger"]["self_edit"]
             else f"Changed {name}. Restart the relay to use it.")
 
