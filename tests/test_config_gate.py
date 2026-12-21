@@ -212,9 +212,6 @@ class ConfigGate(unittest.TestCase):
             self.assertIn("already has", relay.config_gate_apply(dict(rec, poll_id="P9")))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 MODELS = '''
 [threads]
@@ -296,6 +293,15 @@ class RelayModelGate(unittest.TestCase):
         self.assertEqual(len(self.notes), len(bad))
         self.assertIn("already has these values", self.notes[7])
 
+    def test_apply_checks_the_stored_record_again(self):
+        with self.patch():
+            relay.config_gate_ask("relay | models.opus=claude-opus-5-6[1m]")
+            rec = relay.polls()["P1"]
+            relay.polls({"P1": dict(rec, changes={"models.opus": "claude-sonnet-5-6"})})
+            relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Apply")
+        self.assertEqual(self.models()["opus"], "claude-opus-5-5[1m]")
+        self.assertIn("must be a opus model id", self.sent[1])
+
     def test_hand_edit_after_the_ask_wins(self):
         with self.patch():
             relay.config_gate_ask("relay | models.opus=claude-opus-5-6[1m]")
@@ -324,12 +330,14 @@ class RelayModelGate(unittest.TestCase):
         from unittest import mock
         out = {"ok": '{"is_error":false,"result":"OK","modelUsage":{"claude-opus-5-6":{}}}',
                "alias": '{"is_error":false,"result":"OK","modelUsage":{"claude-sonnet-5-6":{}}}',
-               "bad": '{"is_error":true,"result":"","modelUsage":{}}',
+               "bad": '{"is_error":true,"result":"OK","modelUsage":{"claude-opus-9-9":{}}}',
+               "1m": '{"is_error":false,"result":"OK","modelUsage":{"claude-opus-5-6[1m]":{}}}',
                "other": '{"is_error":false,"result":"OK","modelUsage":{"claude-opus-5-5":{}}}'}
         import subprocess
         for key, model, want in (("ok", "claude-opus-5-6[1m]", ("", "claude-opus-5-6")),
                                  ("alias", "sonnet[1m]", ("", "claude-sonnet-5-6")),
                                  ("bad", "claude-opus-9-9", "did not answer"),
+                                 ("1m", "claude-opus-5-6[1m]", ("", "claude-opus-5-6[1m]")),
                                  ("other", "claude-opus-5-6", "did not answer")):
             run = lambda *a, **k: subprocess.CompletedProcess(a, 0, out[key] + "\n", "")
             with Patch(CFG=self.cfg), mock.patch.object(relay.subprocess, "run", run):
@@ -342,3 +350,5 @@ class RelayModelGate(unittest.TestCase):
             self.assertEqual(self.tested, ["opus[1m]"])
             relay.on_vote("V1", "o@s.whatsapp.net", "o", "P1", "Apply")
         self.assertEqual(self.models()["opus"], "opus[1m]")
+if __name__ == "__main__":
+    unittest.main()

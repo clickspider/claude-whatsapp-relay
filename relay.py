@@ -65,7 +65,7 @@ def lead_compact(text):
     a language glues a letter to it (Hebrew 'בhouse of builders'), in a domain ('houseofbuilders.nl') or a tag."""
     return "".join(re.findall(r"\w+", str(text or "").casefold()))
 NAME_RE = re.compile(r"^[a-z]+$")  # owner commands are /<name>
-RESERVED_NAMES = ("new", "stop", "publish", "threads")  # owner command words: an agent of that name hides them
+RESERVED_NAMES = ("new", "stop", "publish", "threads", "relay")  # relay: @@CONFIG target of the thread models (#407)  # owner command words: an agent of that name hides them
 UNTRUSTED_OPEN, UNTRUSTED_CLOSE = "<<<UNTRUSTED", "UNTRUSTED>>>"
 
 DEFAULTS = {
@@ -3476,10 +3476,10 @@ AGENT_HEAD_RE = re.compile(r"^\s*\[\[\s*agent\s*\]\]\s*(#.*)?$")
 # model ids only (threads.models, in its one-line inline-table form). A live test call on the id comes before the
 # poll. Every other global key, path, tool, jid and secret stays the owner's hand edit.
 RELAY_KEYS = tuple(f"models.{n}" for n in MODEL_NAMES)
-MODEL_ID_RE = re.compile(r"(?:claude-)?(opus|sonnet|fable)(?:-\d{1,8}){0,3}(?:\[1m\])?")
+MODEL_ID_RE = re.compile(r"(?:claude-)?(opus|sonnet|fable)(?:-[0-9]{1,8}){0,3}(?:\[1m\])?")
 THREADS_HEAD_RE = re.compile(r"^\s*\[\s*threads\s*\]\s*(#.*)?$")
 MODELS_LINE_RE = re.compile(r"^\s*models\s*=\s*\{[^{}]*\}\s*(#.*)?$")
-MODEL_TEST_SECONDS = 120
+MODEL_TEST_SECONDS = 30  # review #407 F1: it holds the owner queue
 
 
 def relay_now(changes, text):
@@ -3535,9 +3535,10 @@ def model_test(model):
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, AttributeError) as e:
         return f"the test call on {model} failed: {str(e)[:200]}", ""
     base = model.removesuffix("[1m]")
-    used = [k for k in (d.get("modelUsage") or {}) if k == base or not base.startswith("claude-") and base in k]
+    used = [k for k in (d.get("modelUsage") or {}) if k.removesuffix("[1m]") == base or not base.startswith("claude-") and base in k]
     if d.get("is_error") or "OK" not in str(d.get("result", "")).upper() or not used:
-        return f"the test call on {model} did not answer: {(r.stderr.strip() or str(d.get('result', '')))[:200]}", ""
+        return (f"the test call on {model} did not answer as that model (answered as: "
+                f"{', '.join(d.get('modelUsage') or {}) or '-'}): {(r.stderr.strip() or str(d.get('result', '')))[:200]}"), ""
     return "", used[0]
 
 
@@ -3642,8 +3643,12 @@ def config_gate_ask(line):
             new_text = relay_edit(text, changes, stamp)
             err += relay_check(text, new_text, changes)
             if not err:  # the live test last: only for a proposal that is fine otherwise
-                tests = {v: model_test(v) for v in dict.fromkeys(changes.values())}
-                err += [e for e, _ in tests.values() if e]
+                tests = {}
+                for v in dict.fromkeys(changes.values()):  # stop at the first failed id (review #407 F1)
+                    tests[v] = model_test(v)
+                    if tests[v][0]:
+                        err.append(tests[v][0])
+                        break
                 ran = "".join(f"\n{v} answered as: {real}" for v, (_, real) in tests.items())
         elif not err:
             new_text = config_edit(text, name, changes, stamp)
