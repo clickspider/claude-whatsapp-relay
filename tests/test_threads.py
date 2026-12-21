@@ -94,7 +94,9 @@ class ThreadTests(unittest.TestCase):
             ("Good moment for it.\n\n@@TO #406: שתי בדיקות, בלי שליחות.\nחלק א: ביקורת (v8).\n1. אל תגן\n2. בדוק", 3),  # 21:53
             (f"@@REACT: 👀\n{he}\n\n@@TO #392: ביקורת מלאה.\nגבולות:\n1. ענף חדש\nשלב 1:\n1. מפתח זר", 4),  # 21:57
             (f"{he}\n\n@@THREAD: דירה | למצוא דירה.\n1. מחירים\n2. אזור", 2),
-            ("@@TO #385: New rules from the group.\n1. a\n2. b\nAdd these.\n\n@@SKIP", 3)]  # 19 Dec: nothing for the owner
+            ("@@TO #385: New rules from the group.\n1. a\n2. b\nAdd these.\n\n@@SKIP", 3),  # 19 Dec: nothing for the owner
+            ("@@SKIP\n@@TO #385: New rules.\n1. a", 1),
+            (f"{he}\n\n@@TO #386: make the group agent proactive.\n1. Say \"לא בדקתי\" where you did not check.\n2. b", 2)]  # 18 Dec
         for t, k in joins:
             moved = []
             rest, notes = relay.take_thread_markers(t, moved)
@@ -104,6 +106,8 @@ class ThreadTests(unittest.TestCase):
                  f"{he}\n\n@@TO #5: סגור.\nרשמתי את האימון.",  # no list: may be the owner's line
                  f"{he}\n\n@@TO #5: סגור.\n\n1. א\n2. ב",  # a blank line ends the note
                  f"{he}\n\n@@TO #5: סגור.\nרשמתי.\n1. א\n\nעוד משהו?",  # owner text after: only line 1 counts
+                 f"{he}\n\n@@TO #5: he said \"טוב\", close it.\n1. ההשוואה מוכנה\n2. ב",  # one quoted word (review F1)
+                 "@@TO #4: א:\n1. ב\n\n@@TO #5: סגור.\n1. א",  # an earlier note's own lines are no owner text
                  "@@TO #5: סגור.\n1. א\n2. ב",  # all the owner gets
                  "@@DECISION [x]: א\n@@TO #5: סגור.\n1. א",  # a marker line is no owner text
                  "@@TO #4: א\n\n@@TO #5: סגור.\n1. א"]  # nor is another note
@@ -122,6 +126,7 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(self.sent, ["Yes, it goes in.\n(2 lines went to #406)", "(2 lines went to #385)"])
         self.assertEqual([c.args[0][2] for c in td.call_args_list], ["One more.\n1. a\n2. b", "New rules.\n1. a\n2. b", "fine."])
         self.assertNotIn("@@SKIP", str(log.call_args_list))
+        self.assertEqual(relay.SKIP_RE.sub("", "@@SKIP\nOwner line."), "Owner line.")  # review F2
         self.assertEqual(relay.last_sent("Yes.\n\n@@TO #406: One more.\n1. a"), "Yes.")
         self.assertEqual(relay.last_sent("@@TO #385: New.\n1. a\n\n@@SKIP"), "")
         self.sent.clear()

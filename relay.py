@@ -1727,7 +1727,7 @@ def owner_turn(msg_id, text, media_type, batch=None):
         more_news()
 
 
-SKIP_RE = re.compile(r"^\s*@@SKIP\s*:?.*$\n?", re.M)  # 'nothing to send': never sent as text
+SKIP_RE = re.compile(r"^[ \t]*@@SKIP.*$\n?", re.M)  # 'nothing to send': never sent as text; one line only
 DRAFT_RE = re.compile(r"^\s*@@DRAFT\s*:?[ \t]*\n(.*?)\n\s*@@END\s*$\n?", re.M | re.S)
 
 
@@ -2048,23 +2048,27 @@ HEB_RE = re.compile(r"[\u0590-\u05FF]")
 LIST_ITEM_RE = re.compile(r"[\s\u200e\u200f\u202a-\u202e]*(\d+[.)]|[-\u2022*])\s")  # RTL marks before "1."
 
 
+def mostly_heb(s):  # by letters: one quoted Hebrew word does not make an English note Hebrew (#408 review F1)
+    return 2 * len(HEB_RE.findall(s)) > len(re.findall(r"[^\W\d_]", s))
+
+
 def loose_join(note, after, before=()):
     """#368 (15 Dec 2026): note lines right under a one-line marker (no ':') leaked to the owner; on 6 Nov
     the owner's line under one was swallowed. They join the note only when the first one is a list item or
     ends in ':', is in the note's script (owner text is Hebrew, notes mostly not), and the owner still gets
     text after the block. Scored 7/7 leaks, 0/13 owner texts on the 15 Nov-15 Dec cases.
-    #408 (21 Dec 2026): a note as the LAST thing still leaked. Owner text `before` the marker, or a @@SKIP after
-    the block (nothing is meant for the owner), counts too; then a list anywhere in the block is enough.
+    #408 (21 Dec 2026): a note as the LAST thing still leaked. Owner text `before` the marker, or a @@SKIP
+    (nothing is meant for the owner), counts too; then a list anywhere in the block is enough.
     ponytail: a Hebrew note with a Hebrew owner list right under it is still swallowed; the owner then
     sees '(N lines went to ...)', so it is never silent."""
     nxt = after[0] if after else ""
-    if not nxt.strip() or nxt.lstrip().startswith("@@") or bool(HEB_RE.search(note)) != bool(HEB_RE.search(nxt)):
+    if not nxt.strip() or nxt.lstrip().startswith("@@") or mostly_heb(note) != mostly_heb(nxt):
         return False
     end = next((k for k, x in enumerate(after) if not x.strip() or x.lstrip().startswith("@@")), len(after))
     owner = lambda part: any(x.strip() and not x.lstrip().startswith("@@") for x in part)
     if owner(after[end:]):
         block = after[:1]
-    elif owner(before) or any(SKIP_RE.match(x) for x in after[end:]):
+    elif owner(before) or any(SKIP_RE.match(x) for x in [*before, *after[end:]]):
         block = after[:end]
     else:
         return False  # the block may be all the owner gets
