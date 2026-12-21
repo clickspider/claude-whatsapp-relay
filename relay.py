@@ -1100,14 +1100,15 @@ FIX_RE = re.compile(r"^\s*@@(EDIT_LAST|DELETE_LAST)\s*:?\s*(.*)$", re.S)
 
 def apply_fixes(chat, text):
     """'@@EDIT_LAST: <new text>' or '@@DELETE_LAST' fix our OWN last message. Returns the rest."""
-    keep, edit_lines, mode = [], [], None
+    keep, edit_lines, mode, skip = [], [], None, False
     for line in text.splitlines():
         m = FIX_RE.match(line)
+        skip = not m and (skip or bool(SKIP_LINE_RE.match(line)))  # words under a @@SKIP are no part of the edit (#408)
         if m:
             mode = m.group(1)
             if m.group(2).strip():
                 edit_lines.append(m.group(2))
-        elif mode == "EDIT_LAST" and not line.startswith("@@"):
+        elif mode == "EDIT_LAST" and not skip and not line.startswith("@@"):
             edit_lines.append(line)
         else:
             keep.append(line)
@@ -3989,7 +3990,7 @@ def parse_skip(out):
         late = [body[len(said):].strip()]  # body = the lines before the @@SKIP, then those after it
         for k in ("IMAGE", "VIDEO", "FILE"):
             late += m[k][len(before[k]):]
-        m.update({k: before[k] for k in ("IMAGE", "VIDEO", "FILE", "GIF", "STICKER")})
+        m.update({k: before[k] for k in ("IMAGE", "VIDEO", "FILE", "GIF", "STICKER", "MENTION", "QUOTE")})
         if any(late):
             m["NOTE"].append("not sent (it came after a @@SKIP): " + " | ".join(x for x in late if x))
         body = said
@@ -5797,7 +5798,7 @@ def fix_last(a, prompt):
     """A FIX note never becomes a new message: no marker from the agent = its text IS the edit."""
     out = run_agent(a, prompt)
     if not any(FIX_RE.match(l) for l in out.splitlines()):
-        body, _ = parse(out)
+        body, _ = parse_skip(out)  # a bare @@SKIP is no new text
         out = f"@@EDIT_LAST: {body}" if body else ""
     if out:
         apply_fixes(a["jid"], out)

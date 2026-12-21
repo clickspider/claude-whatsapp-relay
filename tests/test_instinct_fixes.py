@@ -90,7 +90,7 @@ class InstinctFixes(unittest.TestCase):
     def test_agent_skip_keeps_the_private_note(self):
         # #408: the @@OWNER line under a @@SKIP was lost (21 and 25 Nov 2026); a second plain line reached the contact
         a = {"name": "alex", "trust": "auto", "checkins": False, "images": True, "videos": False, "files": False,
-             "gifs": False, "mentions": False, "ask_contact": False}
+             "gifs": True, "mentions": True, "ask_contact": False}
         late = "not sent (it came after a @@SKIP): "
         cases = [("@@SKIP\n@@OWNER: she stopped", [], ["she stopped"]),
                  ("@@SKIP\n\n@@OWNER: she stopped\nsince May", [], ["she stopped\nsince May"]),
@@ -100,16 +100,32 @@ class InstinctFixes(unittest.TestCase):
                  ("@@SKIP\n@@IMAGE: a.jpg | hi", [], [late + "a.jpg | hi"]),
                  ("Hi there.\n@@SKIP", ["Hi there."], []),
                  ("Hi there.\n\n@@SKIP\nOnly a heart.", ["Hi there."], [late + "Only a heart."]),
+                 ("Hi there.\n\u00a0@@SKIP\nreason", ["Hi there."], [late + "reason"]),
+                 ("Hi there.\n@@SKIP\n@@GIF: cat\n@@STICKER: dog\n@@MENTION: Dana\n@@QUOTE: #1", ["Hi there."], []),
                  ("Hi there.\n@@OWNER: x", ["Hi there."], ["x"])]
         for out, sent, notes in cases:
             with mock.patch.object(relay, "apply_fixes", lambda c, o: o), mock.patch.object(relay, "pick_react"), \
-                    mock.patch.object(relay, "log_thread"), mock.patch.object(relay, "pick_quote", return_value=None), \
+                    mock.patch.object(relay, "log_thread"), mock.patch.object(relay, "pick_quote", return_value=None) as pq, \
+                    mock.patch.object(relay, "send_gif") as gif, mock.patch.object(relay, "add_mentions") as am, \
                     mock.patch.object(relay, "send_agent_image") as si, \
                     mock.patch.object(relay, "agent_note") as an, mock.patch.object(relay, "send_text") as st:
                 relay.deliver("1@s.whatsapp.net", a, out, False)
             self.assertEqual([c.args[1] for c in st.call_args_list], sent, out)
             self.assertEqual([c.args[1] for c in an.call_args_list], notes, out)
-            si.assert_not_called()
+            si.assert_not_called(), gif.assert_not_called(), am.assert_not_called()
+            self.assertTrue(all(c.args[1] is None for c in pq.call_args_list), out)
+        body, m = relay.parse_skip("@@IMAGE: a.jpg\n@@SKIP\n@@IMAGE: b.jpg")
+        self.assertEqual((body, m["IMAGE"], m["NOTE"]), ("", ["a.jpg"], [late + "b.jpg"]))
+
+    def test_skip_never_edits_the_last_message(self):  # #408 review F2
+        a = {"name": "alex", "jid": "1@s.whatsapp.net"}
+        for out, edits in [("@@SKIP", []), ("@@SKIP\nnothing to fix", []), ("New text", ["New text"]),
+                           ("@@EDIT_LAST: right text\nline 2\n@@SKIP\nHe only sent a heart.", ["right text\nline 2"]),
+                           ("@@SKIP\n@@EDIT_LAST: right\ntext", ["right\ntext"])]:
+            with mock.patch.object(relay, "run_agent", return_value=out), mock.patch.object(relay, "log_thread"), \
+                    mock.patch.object(relay, "last_own", return_value="m1"), mock.patch.object(relay, "api") as api:
+                relay.fix_last(a, "FIX: x")
+            self.assertEqual([c.args[1]["message"] for c in api.call_args_list], edits, out)
 
     # 4/6/8: prompt lines
     def test_prompt_lines(self):
