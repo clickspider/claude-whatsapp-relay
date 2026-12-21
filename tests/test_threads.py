@@ -420,8 +420,11 @@ class ThreadTests(unittest.TestCase):
         relay.thread_dispatch(("new", "Trip budget", "x | model=sonnet | effort=medium"), "x")  # the word alone
         relay.thread_dispatch(("new", "rename", "rename files | effort=low"), "x")  # sonnet
         relay.thread_dispatch(("to", "3", "check it | effort=high"), "x")  # no model tag: still lifted at run time
+        relay.thread_dispatch(("new", "draft", "x | model=sonnet | effort=medium"), "x")  # #407: sonnet at medium
         db = relay.threads_db()
-        self.assertEqual([db[k]["model"] for k in "12"], ["opus", "opus"])
+        self.assertEqual([db[k]["model"] for k in "124"], ["opus", "opus", "sonnet"])
+        self.assertIn("effort=xhigh", relay.MODEL_RULES)
+        self.assertIn("fable = only when the owner asks", relay.MODEL_RULES)
         with mock.patch.object(relay, "run_claude", return_value=R("ok\n@@STATE: review")) as rc:
             relay.thread_run("3", "go")
             args = rc.call_args[0][0]
