@@ -1727,7 +1727,10 @@ def owner_turn(msg_id, text, media_type, batch=None):
         more_news()
 
 
-SKIP_RE = re.compile(r"^[ \t]*@@SKIP.*$\n?", re.M)  # 'nothing to send': never sent as text; one line only
+SKIP_RE = re.compile(r"^\s*@@SKIP\s*:?.*$\n?", re.M)  # 'nothing to send': never sent as text
+# The owner chat only: exactly one line. SKIP_RE also eats the line under a bare @@SKIP; deliver() (contacts)
+# relies on that, so an agent's own words after it never reach the contact (#408 review F2, R2-1).
+SKIP_LINE_RE = re.compile(r"^[ \t]*@@SKIP.*$\n?", re.M)
 DRAFT_RE = re.compile(r"^\s*@@DRAFT\s*:?[ \t]*\n(.*?)\n\s*@@END\s*$\n?", re.M | re.S)
 
 
@@ -1840,7 +1843,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
     if CFG["threads"]["enabled"]:
         moved = []
         answer, notes = take_thread_markers(answer, moved)  # reads a @@SKIP (loose_join)
-        answer = SKIP_RE.sub("", answer).strip()
+        answer = SKIP_LINE_RE.sub("", answer).strip()
         main_log(CFG["owner"]["name"].upper(), text)
         answer = take_decisions("coordinator", answer)
         main_log("COORDINATOR", answer)
@@ -1849,7 +1852,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
             "\n".join(notes[i][2].splitlines()[-k:]) if acks[i].startswith("(")  # not delivered: the owner keeps them
             else f"({k} line{'s' * (k > 1)} went to " + (f"#{notes[i][1]})" if notes[i][0] == "to" else f"the new thread '{notes[i][1]}')")
             for i, k in moved if k]).strip()
-    answer = SKIP_RE.sub("", answer).strip()  # threads off
+    answer = SKIP_LINE_RE.sub("", answer).strip()  # threads off
     if answer:
         send_voice(OWNER, answer) if voice else send_text(OWNER, answer, quote=quote)
     if track == "digest":
@@ -2068,7 +2071,7 @@ def loose_join(note, after, before=()):
     owner = lambda part: any(x.strip() and not x.lstrip().startswith("@@") for x in part)
     if owner(after[end:]):
         block = after[:1]
-    elif owner(before) or any(SKIP_RE.match(x) for x in [*before, *after[end:]]):
+    elif owner(before) or any(SKIP_LINE_RE.match(x) for x in [*before, *after[end:]]):
         block = after[:end]
     else:
         return False  # the block may be all the owner gets
@@ -2656,7 +2659,7 @@ def last_sent(answer):
     blocks never reach the owner): what the restart receipt must find."""
     rest, drafts = take_drafts(answer)
     rest = take_thread_markers(rest)[0] if CFG["threads"]["enabled"] else rest
-    return SKIP_RE.sub("", rest).strip() or (drafts[-1] if drafts else "")
+    return SKIP_LINE_RE.sub("", rest).strip() or (drafts[-1] if drafts else "")
 
 
 def mark_delivered(t0, news):
