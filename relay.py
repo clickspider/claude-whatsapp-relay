@@ -1657,27 +1657,30 @@ def keep_media(path):
 
 
 def owner_prep(msg_id, text, media_type):
-    """One owner message -> (prompt text, wants voice). Sends its own error and returns None."""
+    """One owner message -> (prompt text, wants voice). A file or voice note that cannot be read becomes a
+    line with its path and the reason, so Claude knows it came (22 Dec 2026: a lost note left only an error)."""
     text, voice = text or "", False
     if media_type == "reaction":
         return f"{text}\n{CFG['prompts']['reaction']}", False
     if media_type:
-        path = download(OWNER, msg_id)
-        if not path:
-            send_text(OWNER, f"Could not download the {media_type}.")
-            return None
+        caption = text
+        path, why = "", ""
+        try:
+            path = download(OWNER, msg_id)
+            if path and media_type == "audio":
+                text = transcribe(path)
+        except Exception as e:  # only this message: the ones sent with it still get their answer (#413)
+            why = f"{type(e).__name__}: {e}"[:300]
+        if why or not path or (media_type == "audio" and not text):
+            why = why or ("no words found in it" if path else "the bridge gave no file")
+            print(f"{owner_now():%H:%M} {media_type} {msg_id} not read: {why}", flush=True)
+            note = (f"[{CFG['owner']['name']} sent a {media_type} that the relay could not read. "
+                    f"File: {path or 'not downloaded'}. Message ID: {msg_id}. Reason: {why}. Try to read the file "
+                    "yourself. If you cannot, say in one simple sentence that you did not get this message, without "
+                    "the technical error.]")
+            return resume_note(msg_id) + quoted_text(OWNER, msg_id) + "\n".join(x for x in (note, caption) if x), False
         if media_type == "audio":
             voice = True
-            try:
-                text = transcribe(path)
-            except Exception as e:  # only this note: the messages sent with it still get their answer (#413)
-                print(f"{owner_now():%H:%M} voice note {msg_id} not transcribed: {e}", flush=True)
-                send_text(OWNER, "I could not transcribe your voice note, so I did not read it. "
-                                 "Please send it again or type it.")
-                return None
-            if not text:
-                send_text(OWNER, "I could not understand the voice note.")
-                return None
             text = "(voice note, transcribed) " + text  # see INPUT in the system prompt
         else:
             path = keep_media(path)

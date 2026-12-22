@@ -43,14 +43,11 @@ class BadBytes(unittest.TestCase):
                 self.assertEqual(relay.transcribe(wav), "before 5\ufffd after")
             log.assert_not_called()  # the language split itself worked, no fallback
 
-    def test_a_failed_note_never_drops_the_messages_with_it(self):
+    def prompt_of(self, **fakes):
         sent, asked = [], []
-        with mock.patch.object(relay, "download", return_value="/x.ogg"), \
-                mock.patch.object(relay, "transcribe", side_effect=RuntimeError("whisper broke")), \
-                mock.patch.object(relay, "send_text", lambda chat, text, *a, **k: sent.append(text)), \
-                mock.patch.object(relay, "quoted_text", return_value=""), \
-                mock.patch.object(relay, "owner_now", relay.datetime.datetime.now), \
-                mock.patch.object(relay, "ask_owner_claude", lambda p: asked.append(p) or "@@SKIP"), \
+        with mock.patch.multiple(relay, send_text=lambda chat, text, *a, **k: sent.append(text), quoted_text=lambda *a: "",
+                                 owner_now=relay.datetime.datetime.now, print=lambda *a, **k: None, create=True,
+                                 ask_owner_claude=lambda p: asked.append(p) or "@@SKIP", **fakes), \
                 mock.patch.dict(relay.CFG, {"owner": {**relay.CFG.get("owner", {}), "name": "Sam", "voice_replies": False},
                                             "threads": {**relay.CFG.get("threads", {}), "enabled": False}}):
             try:
@@ -58,9 +55,28 @@ class BadBytes(unittest.TestCase):
             except Exception:  # the delivery after the run needs a full config; the prompt is what counts here
                 if not asked:
                     raise
-        self.assertEqual(len([s for s in sent if "voice note" in s]), 1)
         self.assertEqual(len(asked), 1)
-        self.assertIn("ANSWER: Send", asked[0])
+        self.assertFalse([s for s in sent if "RuntimeError" in s or "not read" in s])  # no technical error to the owner
+        self.assertIn("ANSWER: Send", asked[0])  # the message sent with it is not lost
+        return asked[0]
+
+    def test_an_unread_note_reaches_claude_with_its_file_and_reason(self):
+        def fail(*a):
+            raise RuntimeError("it broke")
+        got = self.prompt_of(download=lambda *a: "/x.ogg", transcribe=fail)
+        self.assertIn("File: /x.ogg. Message ID: v. Reason: RuntimeError: it broke.", got)
+        self.assertNotIn("(voice note, transcribed)", got)
+        self.assertIn("Reason: no words found in it", self.prompt_of(download=lambda *a: "/x.ogg", transcribe=lambda p: ""))
+        self.assertIn("File: not downloaded. Message ID: v. Reason: RuntimeError: it broke.", self.prompt_of(download=fail))
+        self.assertIn("Reason: the bridge gave no file", self.prompt_of(download=lambda *a: None))
+
+    def test_a_cut_character_in_the_transcript_never_stops_the_owner_chat(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
+            d = os.path.join(home, ".claude", "projects", relay.re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(home)))
+            os.makedirs(d)
+            with open(os.path.join(d, "s.jsonl"), "wb") as f:
+                f.write(b'{"message": {"usage": {"input_tokens": 7}}}\n{"x": "\xd7')
+            self.assertEqual(relay.context_tokens("s", home), 7)
 
 
 if __name__ == "__main__":
