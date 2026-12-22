@@ -117,6 +117,9 @@ class BadBytes(unittest.TestCase):
                 self.prompt_of(answer, told=0, threads=True, download=lambda *a: None)
                 self.assertEqual(self.sent, ["Your note is lost, sorry."])
 
+        brief = "@@THREAD: Relay | Check that @@TOLD is removed in every path."  # about the marker: it stays whole
+        self.assertEqual(relay.TOLD_RE.sub("\n", brief), brief)
+
     def test_the_sentence_is_in_the_language_of_the_last_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             path, sent, notes = os.path.join(tmp, "m.db"), [], []

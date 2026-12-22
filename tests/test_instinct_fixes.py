@@ -40,6 +40,17 @@ class InstinctFixes(unittest.TestCase):
         cs.assert_not_called()
         self.assertIn("v4 ready", relay.main_since("coordinator", lambda w: False, peek=True))
 
+    def test_night_digest_with_a_told_marker_is_still_a_skip(self):  # #413 review R2-2
+        relay.CFG["owner"]["night"] = [23, 8]
+        self.news()
+        relay._digest["due"] = True
+        with mock.patch.object(relay, "owner_night", return_value=True), \
+                mock.patch.object(relay, "ask_owner_claude", return_value="@@TOLD\n@@SKIP"), \
+                mock.patch.object(relay, "digest_after_night") as later:
+            relay.coordinator_digest()
+        later.assert_called_once()
+        self.assertIn("v4 ready", relay.main_since("coordinator", lambda w: False, peek=True))
+
     def test_night_digest_urgent_is_sent_and_read(self):
         relay.CFG["owner"]["night"] = [23, 8]
         self.news()

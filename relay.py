@@ -1698,8 +1698,8 @@ UNREAD = "that the relay could not read."  # in the line of owner_prep
 UNREAD_NOTE = ("(The relay could not read something in this turn. When your answer says so, or when you read the file "
                "yourself, add a line with only '@@TOLD' (only when that covers every unread item). Without that line the relay itself says that it did not come through.)\n\n")
 # Only the marker goes, never the words next to it; "\n" in its place, so a sentence under it never joins the
-# note above it (review F1, like DRAFT_RE).
-TOLD_RE = re.compile(r"[^\S\n]*[*`]*@@TOLD\b[*`]*[^\S\n]*:?[^\S\n]*")
+# note above it (review F1, like DRAFT_RE). Only at the start or end of a line: a brief about the marker stays whole.
+TOLD_RE = re.compile(r"^[^\S\n]*[*`]*@@TOLD\b[*`]*[^\S\n]*:?[^\S\n]*|[^\S\n]*[*`]*@@TOLD[*`]*[^\S\n]*$", re.M)
 _unread_told = set()  # message IDs of a thread's unread notes the owner already heard about
 
 
@@ -2704,12 +2704,14 @@ def _coordinator_digest():
     answer, _ = take_react(apply_fixes(OWNER, ask_owner_claude(
         head + DIGEST_PROMPT.format(name=CFG["owner"]["name"]) + (NIGHT_PROMPT if night else "")
         + (MORNING_PROMPT if _digest.pop("morning", False) and not night else ""))))
+    answer = TOLD_RE.sub("\n", answer).strip()  # before the checks for silence: it must not hide a @@SKIP
     if night and not SKIP_RE.sub("", answer).strip():
         return digest_after_night()  # the news stays unread: the morning digest sends it
     items = [] if news.endswith(PAGE_CUT) else finished_items(news)  # one line per result, at its last piece
     if items and not SKIP_RE.sub("", answer).strip():  # delivery check: finished work never vanishes in a @@SKIP
         answer, _ = take_react(apply_fixes(OWNER, ask_owner_claude(
             head + DELIVERY_PROMPT.format(name=CFG["owner"]["name"], items="\n".join(f"- {i}" for i in items)))))
+        answer = TOLD_RE.sub("\n", answer).strip()
         if not SKIP_RE.sub("", answer).strip():  # silence is a recorded choice, never a lost event
             main_log("COORDINATOR", "Chose silence (it already reached the owner) for: " + "; ".join(items))
             must = [i[len("🔔 mail: "):] for i in items if i.startswith("🔔 mail: ")]
