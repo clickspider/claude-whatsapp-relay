@@ -70,6 +70,31 @@ class BadBytes(unittest.TestCase):
         self.assertIn("File: not downloaded. Message ID: v. Reason: RuntimeError: it broke.", self.prompt_of(download=fail))
         self.assertIn("Reason: the bridge gave no file", self.prompt_of(download=lambda *a: None))
 
+    def test_a_whisper_that_dies_halfway_is_no_whole_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            whisper = os.path.join(tmp, "whisper")
+            with open(whisper, "w") as f:
+                f.write("#!/bin/sh\necho first half\nexit 1\n")
+            os.chmod(whisper, 0o700)
+            paths = {"ffmpeg": "/usr/bin/true", "whisper_cli": whisper, "whisper_model": "m", "whisper_model_he": "",
+                     "whisper_language": "auto", "whisper_prompt_he": "", "whisper_fixes": {}}
+            with mock.patch.dict(relay.CFG, {"paths": paths}):
+                got = self.prompt_of(download=lambda *a: "/x.ogg")
+                with mock.patch.object(relay, "download", return_value="/x.ogg"), mock.patch("builtins.print"):
+                    contact = relay.media_text({}, "c", "v", "", "audio")
+        self.assertIn("Reason: whisper failed, exit code 1.", got)
+        self.assertNotIn("first half", got)
+        self.assertEqual(contact, "(sent a voice note that could not be transcribed)")
+
+    def test_an_unread_image_keeps_its_caption(self):
+        with mock.patch.multiple(relay, download=lambda *a: None, quoted_text=lambda *a: "", print=lambda *a, **k: None,
+                                 owner_now=relay.datetime.datetime.now, create=True), \
+                mock.patch.dict(relay.CFG, {"owner": {**relay.CFG.get("owner", {}), "name": "Sam"}}):
+            text, voice = relay.owner_prep("i", "is this the right one?", "image")
+        self.assertIn("could not read", text)
+        self.assertTrue(text.endswith("\nis this the right one?"))
+        self.assertFalse(voice)
+
     def test_a_cut_character_in_the_transcript_never_stops_the_owner_chat(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
             d = os.path.join(home, ".claude", "projects", relay.re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(home)))

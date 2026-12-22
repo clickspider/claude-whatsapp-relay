@@ -1000,7 +1000,8 @@ def transcribe(path):
             prompt = ["--prompt", p["whisper_prompt_he"], "--carry-initial-prompt"] if hebrew and p["whisper_prompt_he"] else []
             # errors="replace": whisper can print half a Hebrew letter. Strict decoding lost the whole note (#413)
             model, lang = (p["whisper_model_he"], "he") if hebrew else (p["whisper_model"], p["whisper_language"])
-            return subprocess.run([p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + prompt,
+            # check=True: a whisper that dies halfway is a failure, never half a note that looks whole
+            return subprocess.run([p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + prompt, check=True,
                                   capture_output=True, text=True, errors="replace", timeout=600).stdout.strip()
 
         parts = None
@@ -1670,14 +1671,15 @@ def owner_prep(msg_id, text, media_type):
             if path and media_type == "audio":
                 text = transcribe(path)
         except Exception as e:  # only this message: the ones sent with it still get their answer (#413)
-            why = f"{type(e).__name__}: {e}"[:300]
+            why = (f"{os.path.basename(e.cmd[0])} failed, exit code {e.returncode}"
+                   if isinstance(e, subprocess.CalledProcessError) else f"{type(e).__name__}: {e}"[:300])
         if why or not path or (media_type == "audio" and not text):
             why = why or ("no words found in it" if path else "the bridge gave no file")
             print(f"{owner_now():%H:%M} {media_type} {msg_id} not read: {why}", flush=True)
             note = (f"[{CFG['owner']['name']} sent a {media_type} that the relay could not read. "
                     f"File: {path or 'not downloaded'}. Message ID: {msg_id}. Reason: {why}. Try to read the file "
-                    "yourself. If you cannot, say in one simple sentence that you did not get this message, without "
-                    "the technical error.]")
+                    "yourself. If you cannot, say in one simple sentence that this file or voice note did not come "
+                    "through, without the technical error.]")
             return resume_note(msg_id) + quoted_text(OWNER, msg_id) + "\n".join(x for x in (note, caption) if x), False
         if media_type == "audio":
             voice = True
@@ -4450,7 +4452,11 @@ def media_text(a, src_chat, msg_id, text, media_type):
     if media_type and media_type != "reaction":  # a reaction's text is already written by on_reaction
         path = download(src_chat, msg_id)
         if path and media_type == "audio":
-            text = "(voice note, transcribed) " + transcribe(path)
+            try:
+                text = "(voice note, transcribed) " + transcribe(path)
+            except (OSError, ValueError, wave.Error, subprocess.SubprocessError) as e:  # the agent asks for it again (#413)
+                print(f"voice note {msg_id} not transcribed: {e}", flush=True)
+                text = "(sent a voice note that could not be transcribed)"
         elif path:
             media = os.path.join(a["home"], "media")  # the agent can only read its own folders
             os.makedirs(media, exist_ok=True)
