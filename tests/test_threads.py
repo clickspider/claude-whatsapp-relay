@@ -103,6 +103,9 @@ class ThreadTests(unittest.TestCase):
              "Realworks ל-Claude.\n3. עדכן את דף הפגישה לעמוד אחד.\n\n@@TO #406: שני עדכונים:\n1. א", 3),
             # the note line itself has more English letters than Hebrew ones (21 Dec 22:45)
             (f"{he}\n\n@@TO #408: דניאל הצביע בסקר \"Relay: install #408\". הפעל את `apply.sh`.\n1. הפעל פעם אחת\n2. דווח", 2),
+            # the first two list lines are all English names: the whole block counts (#408 review R2-1)
+            (f"{he}\n\n@@TO #5: שלושה דברים מהפגישה.\n1. Realworks CRM, Housapp\n2. Google Maps, Comet\n3. עדכן את דף הפגישה "
+             "לעמוד אחד, ובדוק את הנסיעה ואת החניה ליום חמישי בבוקר", 3),
             ("@@TO #3: Two asks.\n1. SPONSORS line\n2. GEO check\n\nזה בדרך, אעדכן אותך כשהכול מוכן.", 2),  # only the block counts
             (f"{he}\n\n@@TO #3: Two asks.\n1. SPONSORS line on the first screen\n2. \"נראה טוב\"\n3. GEO check of the whole live site", 3)]
         for t, k in joins:

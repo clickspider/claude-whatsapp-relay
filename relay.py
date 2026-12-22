@@ -920,7 +920,7 @@ def voice_spans(wav):
     with wave.open(wav) as w:
         dur = w.getnframes() / w.getframerate()
     err = subprocess.run([CFG["paths"]["ffmpeg"], "-nostats", "-i", wav, "-af", "silencedetect=noise=-35dB:d=0.4",
-                          "-f", "null", "-"], capture_output=True, text=True, timeout=300).stderr
+                          "-f", "null", "-"], capture_output=True, text=True, errors="replace", timeout=300).stderr
     # ponytail: at most ~60 spans (each costs ~0.8 s to detect), so a long call cuts more coarsely
     every = max(8, dur / 60)
     hard, cuts, last = every * 1.75, [], 0.0
@@ -944,7 +944,7 @@ def detect_langs(wav, spans, tmp):
     for i, (a, b) in enumerate(spans):
         files += ["-f", wav_cut(wav, a, b, os.path.join(tmp, f"d{i}.wav"))]
     err = subprocess.run([p["whisper_cli"], "-m", p["whisper_model"], "-dl", "-l", "auto"] + files,
-                         capture_output=True, text=True, timeout=600).stderr
+                         capture_output=True, text=True, errors="replace", timeout=600).stderr
     found = [(lang, float(prob)) for lang, prob in re.findall(r"auto-detected language: (\w+) \(p = ([\d.]+)\)", err)]
     if len(found) != len(spans):
         raise ValueError(f"language detection: {len(found)} answers for {len(spans)} spans")
@@ -998,9 +998,10 @@ def transcribe(path):
 
         def run(f, hebrew):
             prompt = ["--prompt", p["whisper_prompt_he"], "--carry-initial-prompt"] if hebrew and p["whisper_prompt_he"] else []
+            # errors="replace": whisper can print half a Hebrew letter. Strict decoding lost the whole note (#413)
             model, lang = (p["whisper_model_he"], "he") if hebrew else (p["whisper_model"], p["whisper_language"])
             return subprocess.run([p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + prompt,
-                                  capture_output=True, text=True, timeout=600).stdout.strip()
+                                  capture_output=True, text=True, errors="replace", timeout=600).stdout.strip()
 
         parts = None
         if p["whisper_language"] == "auto" and os.path.isfile(p["whisper_model_he"]):
@@ -1527,7 +1528,7 @@ def hold_if_stopping():
 def run_claude(args, cwd, prompt):
     # The prompt goes in on stdin, never as an argument.
     p = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True)
+                         stderr=subprocess.PIPE, text=True, errors="replace")
     p.relay_key = getattr(_wk, "key", None)
     p.vote = getattr(_wk, "vote", None)  # a vote job's run: an owner-chat /stop ends it too (stop_runs)
     p.preempt = getattr(_wk, "preempt", False)
@@ -1583,7 +1584,7 @@ def context_tokens(sid, cwd=None):
     if not os.path.exists(path):
         return 0
     last = 0
-    with open(path) as f:
+    with open(path, errors="replace") as f:  # a killed run can leave half a character at the end
         for line in f:
             if '"usage"' not in line:
                 continue
@@ -1667,7 +1668,13 @@ def owner_prep(msg_id, text, media_type):
             return None
         if media_type == "audio":
             voice = True
-            text = transcribe(path)
+            try:
+                text = transcribe(path)
+            except Exception as e:  # only this note: the messages sent with it still get their answer (#413)
+                print(f"{owner_now():%H:%M} voice note {msg_id} not transcribed: {e}", flush=True)
+                send_text(OWNER, "I could not transcribe your voice note, so I did not read it. "
+                                 "Please send it again or type it.")
+                return None
             if not text:
                 send_text(OWNER, "I could not understand the voice note.")
                 return None
@@ -3560,7 +3567,7 @@ def model_test(model):
     try:
         r = subprocess.run([CFG["paths"]["claude"], "-p", "--model", model, "--tools", "", "--strict-mcp-config",
                             "--setting-sources", "", "--no-session-persistence", "--output-format", "json"],
-                           input="Reply with the word OK only.", capture_output=True, text=True,
+                           input="Reply with the word OK only.", capture_output=True, text=True, errors="replace",
                            timeout=MODEL_TEST_SECONDS, cwd=CFG["paths"]["state_dir"])
         d = json.loads(r.stdout.strip().splitlines()[-1])
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, AttributeError) as e:
@@ -4421,7 +4428,7 @@ def video_text(dest):
     """Read cannot open a video: up to 12 frames as images, plus the sound as text. 1 Nov 2026."""
     p = CFG["paths"]
     out = subprocess.run([p["ffmpeg"].replace("ffmpeg", "ffprobe"), "-v", "error", "-show_entries", "format=duration",
-                          "-of", "csv=p=0", dest], capture_output=True, text=True).stdout.strip()
+                          "-of", "csv=p=0", dest], capture_output=True, text=True, errors="replace").stdout.strip()
     dur = max(float(out or 1), 1)
     subprocess.run([p["ffmpeg"], "-loglevel", "error", "-y", "-i", dest, "-vf", f"fps=12/{dur:.2f},scale=768:-2",
                     "-frames:v", "12", dest + "-frame%02d.jpg"], check=True, timeout=300)
@@ -4765,7 +4772,7 @@ def git(*args, **kw):
     env = dict(os.environ)
     if p["ssh_key"]:
         env["GIT_SSH_COMMAND"] = f"ssh -i {os.path.expanduser(p['ssh_key'])} -o IdentitiesOnly=yes"
-    return subprocess.run(["git", "-C", HERE, *args], capture_output=True, text=True, env=env,
+    return subprocess.run(["git", "-C", HERE, *args], capture_output=True, text=True, errors="replace", env=env,
                           timeout=120, **kw)
 
 
@@ -4779,7 +4786,7 @@ def unpublished():
 
 def tests_pass():
     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", os.path.join(HERE, "tests")],
-                       cwd=HERE, capture_output=True, text=True, timeout=300)
+                       cwd=HERE, capture_output=True, text=True, errors="replace", timeout=300)
     return r.returncode == 0, (r.stderr or r.stdout)[-400:]
 
 
@@ -5829,7 +5836,7 @@ def load_check(path, conf=""):
     crash-looped for 35 minutes."""
     try:
         r = subprocess.run([sys.executable, "-I", "-c", LOAD_CHECK, path, conf],
-                           capture_output=True, text=True, timeout=60, cwd=os.path.dirname(path))
+                           capture_output=True, text=True, errors="replace", timeout=60, cwd=os.path.dirname(path))
     except subprocess.TimeoutExpired:
         return "the load check took more than 60 s"
     return "" if r.returncode == 0 else (r.stderr or r.stdout or f"exit {r.returncode}").strip()
