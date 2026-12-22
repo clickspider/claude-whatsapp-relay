@@ -102,7 +102,9 @@ class ThreadTests(unittest.TestCase):
              "\"a lot of clicks\". לדברי Danny, Realworks ישיקו \"an api to claude in q2\".\n2. בדוק היום מול מקורות: Housapp, והחיבור של "
              "Realworks ל-Claude.\n3. עדכן את דף הפגישה לעמוד אחד.\n\n@@TO #406: שני עדכונים:\n1. א", 3),
             # the note line itself has more English letters than Hebrew ones (21 Dec 22:45)
-            (f"{he}\n\n@@TO #408: דניאל הצביע בסקר \"Relay: install #408\". הפעל את `apply.sh`.\n1. הפעל פעם אחת\n2. דווח", 2)]
+            (f"{he}\n\n@@TO #408: דניאל הצביע בסקר \"Relay: install #408\". הפעל את `apply.sh`.\n1. הפעל פעם אחת\n2. דווח", 2),
+            ("@@TO #3: Two asks.\n1. SPONSORS line\n2. GEO check\n\nזה בדרך, אעדכן אותך כשהכול מוכן.", 2),  # only the block counts
+            (f"{he}\n\n@@TO #3: Two asks.\n1. SPONSORS line on the first screen\n2. \"נראה טוב\"\n3. GEO check of the whole live site", 3)]
         for t, k in joins:
             moved = []
             rest, notes = relay.take_thread_markers(t, moved)
@@ -110,6 +112,7 @@ class ThreadTests(unittest.TestCase):
             self.assertNotIn("\n1. ", rest)
         stays = [f"{he}\n\n@@TO #5: done.\n1. ההשוואה מוכנה\n2. ב",  # other script
                  f"{he}\n\n@@TO #5: done, log it.\n1. FiveTimesFaster, PostHog: מוכן\n2. ההשוואה מוכנה, ואפשר להחליט",  # 22 Dec
+                 f"{he}\n\n@@TO #5: log it.\nהנה המתחרים מהתוכנית:\n1. NEXTRIQ: https://nextriq.nl/en/ai-agency\n2. DenkBot: https://denkbot.nl",
                  f"{he}\n\n@@TO #5: סגור.\nרשמתי את האימון.",  # no list: may be the owner's line
                  f"{he}\n\n@@TO #5: סגור.\n\n1. א\n2. ב",  # a blank line ends the note
                  f"{he}\n\n@@TO #5: סגור.\nרשמתי.\n1. א\n\nעוד משהו?",  # owner text after: only line 1 counts

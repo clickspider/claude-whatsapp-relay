@@ -2064,11 +2064,12 @@ def loose_join(note, after, before=()):
     text after the block. Scored 7/7 leaks, 0/13 owner texts on the 15 Nov-15 Dec cases.
     #408 (21 Dec 2026): a note as the LAST thing still leaked. Owner text `before` the marker, or a @@SKIP
     (nothing is meant for the owner), counts too; then a list anywhere in the block is enough.
-    22 Dec 2026: the script is read from the whole block: one item full of English names made a Hebrew list leak.
+    22 Dec 2026: Hebrew = the first line or the whole block: one item full of English names made a Hebrew list
+    leak, and a list of links under a Hebrew line stays the owner's.
     ponytail: a Hebrew note with a Hebrew owner list right under it is still swallowed; the owner then
     sees '(N lines went to ...)', so it is never silent."""
     end = next((k for k, x in enumerate(after) if not x.strip() or x.lstrip().startswith("@@")), len(after))
-    if not end or is_heb(note) != is_heb("\n".join(after[:end])):
+    if not end or is_heb(note) != (is_heb(after[0]) or is_heb("\n".join(after[:end]))):
         return False
     owner = lambda part: any(x.strip() and not x.lstrip().startswith("@@") for x in part)
     if owner(after[end:]):
@@ -2470,8 +2471,8 @@ def apply_hold():
 
 def note_tag(sid):
     """The tag that marks a real coordinator note (#245): a page or file cannot know the session's random id.
-    #408 (22 Dec 2026): it was new per run, but a resumed session keeps the system prompt of its FIRST run, so
-    each later run saw a wrong tag on real notes. One tag per session: the same in the old prompt and the hook.
+    #408 (22 Dec 2026): it was new per run, but a resumed session keeps the system prompt of its FIRST run
+    (until a compaction), so each later run saw a wrong tag on real notes. One tag per session: the same in the old prompt and the hook.
     ponytail: sessions that started before this fix keep the mismatch until their next hand-off or compaction."""
     return hashlib.sha256(f"relay note tag {sid}".encode()).hexdigest()[:12]
 
