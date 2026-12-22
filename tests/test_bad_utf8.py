@@ -1,16 +1,26 @@
 """#413: whisper printed half a Hebrew letter (22 Dec 2026) and the owner's voice note was lost.
 Real child processes print the bad byte, so the real decoding runs. Run: python3 -m unittest discover tests"""
-import os, stat, sys, tempfile, unittest, wave
+import os, sqlite3, stat, sys, tempfile, unittest, wave
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import relay  # noqa: E402
+from test_config import write_cfg  # noqa: E402
 
 # "5" + the second byte of a Hebrew letter whose first byte is missing, as in the real note
 BAD = r"import sys; sys.stdin.read(); sys.stdout.buffer.write(b'before 5\x98 after'); sys.stderr.buffer.write(b'\x98')"
 
 
 class BadBytes(unittest.TestCase):
+    def setUp(self):
+        tmp, old = tempfile.TemporaryDirectory(), (dict(relay.CFG), relay.OWNER)
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(lambda: (relay.CFG.clear(), relay.CFG.update(old[0]), setattr(relay, "OWNER", old[1])))
+        cfg = relay.load_config(write_cfg(tmp.name, "[threads]\nenabled = false\n"))
+        os.makedirs(cfg["paths"]["state_dir"], exist_ok=True)
+        relay.CFG.clear(), relay.CFG.update(cfg)
+        relay.OWNER = cfg["owner"]["jid"]
+
     def test_run_claude_keeps_the_answer(self):
         """The run may already have sent a mail: its answer must arrive, never an error that asks for a re-run."""
         with mock.patch.dict(relay.CFG, {"limits": {"run_timeout_seconds": 20}}):
@@ -43,21 +53,18 @@ class BadBytes(unittest.TestCase):
                 self.assertEqual(relay.transcribe(wav), "before 5\ufffd after")
             log.assert_not_called()  # the language split itself worked, no fallback
 
-    def prompt_of(self, answer="@@TOLD\nok", told=0, **fakes):
+    def prompt_of(self, answer="@@TOLD\nok", told=0, threads=False, **fakes):
         sent, asked = [], []
         with mock.patch.multiple(relay, send_text=lambda chat, text, *a, **k: sent.append(text), quoted_text=lambda *a: "",
                                  owner_now=relay.datetime.datetime.now, print=lambda *a, **k: None, create=True,
                                  ask_owner_claude=lambda p: asked.append(p) or answer, **fakes), \
-                mock.patch.dict(relay.CFG, {"owner": {**relay.CFG.get("owner", {}), "name": "Sam", "voice_replies": False},
-                                            "threads": {**relay.CFG.get("threads", {}), "enabled": False}}):
-            try:
-                relay.owner_turn(None, None, None, batch=[("v", "", "audio"), ("t", "ANSWER: Send", "")])
-            except Exception:  # the delivery after the run needs a full config; the prompt is what counts here
-                if not asked:
-                    raise
+                mock.patch.dict(relay.CFG, {"threads": {**relay.CFG["threads"], "enabled": threads}}):
+            relay.owner_turn(None, None, None, batch=[("v", "", "audio"), ("t", "ANSWER: Send", "")])
         self.assertEqual(len(asked), 1)
         self.assertIn("@@TOLD", asked[0])
         self.assertEqual(sum("send it again" in s for s in sent), told)
+        self.assertNotIn("@@TOLD", "".join(sent))
+        self.sent = sent
         self.assertFalse([s for s in sent if "RuntimeError" in s or "not downloaded" in s])  # no technical error to the owner
         self.assertIn("ANSWER: Send", asked[0])  # the message sent with it is not lost
         return asked[0]
@@ -80,7 +87,7 @@ class BadBytes(unittest.TestCase):
             os.chmod(whisper, 0o700)
             paths = {"ffmpeg": "/usr/bin/true", "whisper_cli": whisper, "whisper_model": "m", "whisper_model_he": "",
                      "whisper_language": "auto", "whisper_prompt_he": "", "whisper_fixes": {}}
-            with mock.patch.dict(relay.CFG, {"paths": paths}):
+            with mock.patch.dict(relay.CFG, {"paths": {**relay.CFG["paths"], **paths}}):
                 got = self.prompt_of(download=lambda *a: "/x.ogg")
                 with mock.patch.object(relay, "download", return_value="/x.ogg"), mock.patch("builtins.print"):
                     contact = relay.media_text({}, "c", "v", "", "audio")
@@ -102,6 +109,34 @@ class BadBytes(unittest.TestCase):
         self.prompt_of("@@SKIP", told=1, **gone)
         self.prompt_of("Here is your answer.", told=1, **gone)
         self.prompt_of("Your voice note did not come through.\n@@TOLD", told=0, **gone)
+
+    def test_told_takes_only_the_marker_never_the_sentence(self):
+        for answer in ("@@TOLD: Your note is lost, sorry.", "Your note is lost, sorry. @@TOLD", "**@@TOLD**\nYour note is lost, sorry.",
+                       "@@TO #5: do this:\n1. one\n@@TOLD\nYour note is lost, sorry."):
+            with self.subTest(answer), mock.patch.multiple(relay, thread_dispatch=lambda t, x: "sent", main_log=lambda *a: None):
+                self.prompt_of(answer, told=0, threads=True, download=lambda *a: None)
+                self.assertEqual(self.sent, ["Your note is lost, sorry."])
+
+    def test_the_sentence_is_in_the_language_of_the_last_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, sent, notes = os.path.join(tmp, "m.db"), [], []
+            c = sqlite3.connect(path)
+            c.execute("CREATE TABLE messages (chat_jid, is_from_me, content, media_type, timestamp)")
+            say = lambda t, me=0: c.execute("INSERT INTO messages VALUES (?, ?, ?, '', (SELECT count(*) FROM messages))", (relay.OWNER, me, t))
+            with mock.patch.multiple(relay, db=lambda n: sqlite3.connect(path), main_log=lambda *a: None,
+                                     send_text=lambda chat, t: sent.append(t), agent_note=lambda *a: notes.append(a)):
+                for who, me in (("שלום", 0), ("hi", 1), ("hello", 0), ("כן", 1)):
+                    say(who, me), c.commit()
+                    relay.tell_unread()
+                with mock.patch.object(relay, "send_text", side_effect=OSError("bridge down")), mock.patch("builtins.print"):
+                    relay.tell_unread()  # no error: the answer behind it still goes out
+            c.close()
+        self.assertEqual(["לא" in t for t in sent], [True, True, False, False])
+        self.assertEqual(len(notes), 1)
+
+    def test_a_partial_transcript_names_its_file(self):
+        with mock.patch.multiple(relay, download=lambda *a: "/x.ogg", transcribe=lambda p: "half\n" + relay.PARTIAL, quoted_text=lambda *a: ""):
+            self.assertTrue(relay.owner_prep("v", "", "audio")[0].endswith(relay.PARTIAL + " [The recording: /x.ogg]"))
 
     def test_a_note_to_a_thread_that_cannot_be_read(self):
         ran, said = [], []

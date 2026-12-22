@@ -1019,18 +1019,25 @@ def transcribe(path):
             model, lang = (p["whisper_model_he"], "he") if hebrew else (p["whisper_model"], p["whisper_language"])
             # -mc 0: no memory of the text before, so one repeated line never becomes a loop (#413). It also drops
             # the prompt (names), so the Hebrew model gets it only when it got stuck.
-            tries = [prompt or ["-mc", "0"], ["-mc", "0", "-et", "2.8"]]  # -et: whisper itself sees a loop sooner
-            best = None
-            for extra in tries:
-                # check=True: a whisper that dies halfway is a failure, never half a note that looks whole
-                text = subprocess.run([p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + extra, check=True,
-                                      capture_output=True, text=True, errors="replace", timeout=600).stdout.strip()
-                if not stuck(text):
-                    return text
-                print(f"whisper got stuck ({' '.join(extra)[:20]})", flush=True)
-                best = max(best or text, text, key=lambda t: len(set(t.split())))  # the one with more of the note
+            # check=True: a whisper that dies halfway is a failure, never half a note that looks whole
+            whisper = lambda extra: subprocess.run(
+                [p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + extra, check=True,
+                capture_output=True, text=True, errors="replace", timeout=600).stdout.strip()
+            words = lambda t: len(set(t.split()))
+            text = whisper(prompt or ["-mc", "0"])
+            if not stuck(text):
+                return text
+            try:
+                again = whisper(["-mc", "0", "-et", "2.8"])  # -et: whisper itself sees a loop sooner
+            except (OSError, subprocess.SubprocessError) as e:  # the first text still holds a part of the note
+                again = ""
+                print(f"whisper retry failed: {type(e).__name__}", flush=True)
+            fine = not stuck(again) and words(again) >= words(text) / 4  # "" or "Thank you." is no better text
+            print(f"whisper got stuck, second run {'fine' if fine else 'no better'}", flush=True)
+            if fine:
+                return again
             partial.append(f)
-            return best
+            return max(text, again, key=words)
 
         partial = []
 
@@ -1689,8 +1696,10 @@ def keep_media(path):
 
 UNREAD = "that the relay could not read."  # in the line of owner_prep
 UNREAD_NOTE = ("(The relay could not read something in this turn. When your answer says so, or when you read the file "
-               "yourself, add a line '@@TOLD'. Without that line the relay itself says that it did not come through.)\n\n")
-TOLD_RE = re.compile(r"^[^\S\n]*@@TOLD\b.*$\n?", re.M)
+               "yourself, add a line with only '@@TOLD' (only when that covers every unread item). Without that line the relay itself says that it did not come through.)\n\n")
+# Only the marker goes, never the words next to it; "\n" in its place, so a sentence under it never joins the
+# note above it (review F1, like DRAFT_RE).
+TOLD_RE = re.compile(r"[^\S\n]*[*`]*@@TOLD\b[*`]*[^\S\n]*:?[^\S\n]*")
 _unread_told = set()  # message IDs of a thread's unread notes the owner already heard about
 
 
@@ -1704,8 +1713,14 @@ def tell_unread():
         c.close()
     except (sqlite3.Error, KeyError):
         row = None
-    send_text(OWNER, "לא הצלחתי לקרוא את ההקלטה או הקובץ האחרון. אפשר לשלוח שוב?" if row and re.search(r"[֐-׿]", row[0])
-              else "I could not read your last voice note or file. Can you send it again?")
+    say = ("לא הצלחתי לקרוא את ההקלטה או הקובץ האחרון. אפשר לשלוח שוב?" if row and re.search(r"[֐-׿]", row[0])
+           else "I could not read your last voice note or file. Can you send it again?")
+    try:
+        send_text(OWNER, say)
+        main_log("RELAY", say)  # the coordinator sees that the owner knows
+    except Exception as e:  # never stops the answer or the thread behind it: the coordinator says it instead
+        print(f"unread note, the owner was not told: {e}", flush=True)
+        agent_note("relay", "The owner does not know yet that a voice note or file did not come through. Tell them.")
 
 
 def owner_prep(msg_id, text, media_type):
@@ -1787,8 +1802,7 @@ def owner_turn(msg_id, text, media_type, batch=None):
         emoji = "👀"  # #232 (owner 19 Nov 12:37): work handed to a thread gets 👀 in code, never only by memory;
         # #395 review F1: a free emoji (🔎, ⏳) on a hand-off is replaced too, or the 👀->✅ swap never comes
     pick_react(OWNER, emoji)
-    told, answer = TOLD_RE.search(answer), TOLD_RE.sub("", answer).strip()
-    if unread and not told:  # before the answer: a crash in between can only say it twice, never lose it
+    if unread and not TOLD_RE.search(answer):  # before the answer: a crash in between can only say it twice, never lose it
         tell_unread()
     coordinator_send(answer, text, voice=voice, refs=refs)
     if news and not night:
@@ -1889,6 +1903,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
     qm = re.search(r"^\s*@@QUOTE\s*:?\s*(.*)$", answer, re.M)
     quote = pick_quote(OWNER, qm.group(1) if qm else None, refs, auto_last=len(refs or {}) > 1)
     answer = re.sub(r"^\s*@@QUOTE\s*:?.*$\n?", "", answer, flags=re.M).strip()
+    answer = TOLD_RE.sub("\n", answer).strip()  # here, so a digest never shows it either
     mark_sending(*[mid for mid, _, _ in (refs or {}).values()])
     track = track or next((mid for mid, _, _ in reversed(list((refs or {}).values())) if mid in _inflight), None)
     answer, drafts = take_drafts(answer)
@@ -2889,9 +2904,11 @@ def thread_route(msg_id, text, media_type):
     def turn():
         prep = owner_prep(msg_id, text, media_type)
         if prep:
-            if UNREAD in prep[0] and msg_id not in _unread_told:  # a thread never writes to the owner itself
-                _unread_told.add(msg_id)
-                tell_unread()
+            if UNREAD in prep[0]:  # a thread never writes to the owner itself
+                if msg_id not in _unread_told:
+                    tell_unread()
+                    _unread_told.add(msg_id)
+                prep = (prep[0] + "\n(The relay already told them that it did not come through.)", prep[1])
             threads_db(n, state="working")  # a message to a closed thread opens it again
             main_log(f"{CFG['owner']['name'].upper()} to #{n}", prep[0])
             thread_run(n, f"{CFG['owner']['name']} SAYS: {prep[0]}")

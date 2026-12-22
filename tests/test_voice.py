@@ -42,6 +42,8 @@ class TranscribeTests(unittest.TestCase):
                 return SimpleNamespace(stdout="", stderr="".join(
                     f"auto-detected language: {x} (p = 0.95)\n" for x in answers))
             if says:
+                if isinstance(says[0], Exception):
+                    raise says.pop(0)
                 return SimpleNamespace(stdout=says.pop(0), stderr="")
             return SimpleNamespace(stdout=f" {'HE' if args[args.index('-m') + 1] == he else 'MAIN'} VNs\n", stderr="")
 
@@ -99,6 +101,11 @@ class TranscribeTests(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         self.assertTrue(text.startswith("Much more"))
         self.assertTrue(text.endswith(relay.PARTIAL))
+
+    def test_a_failed_or_empty_retry_keeps_the_first_text(self):
+        for bad in (relay.subprocess.TimeoutExpired("whisper", 600), relay.subprocess.CalledProcessError(1, "whisper"), "", "You"):
+            text, _ = self.run_it(["en"] * 2, says=[self.LOOP, bad])
+            self.assertTrue(text.startswith("First part") and text.endswith(relay.PARTIAL), (bad, text))
 
     def test_what_counts_as_stuck(self):
         for t in (self.LOOP, "so like there is the bread " * 5, "it just feels a bit blurry and meshed together " * 3,
