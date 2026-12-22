@@ -230,6 +230,7 @@ class ApplyHold(unittest.TestCase):
         for how, sid, prompt, hook in seen:
             first.setdefault(sid, prompt)
             self.assertIn(hook, (None, first[sid]), seen)
+            self.assertEqual(prompt, first[sid], seen)  # a compaction takes the current prompt (review F1)
         self.assertEqual([x[0] for x in seen], ["--session-id", "--resume", "--resume", "--session-id",
                                                 "--resume", "--resume", "--session-id"])
         self.assertEqual(len(set(first.values())), len(first))  # another session, another tag

@@ -2470,7 +2470,7 @@ def note_tag(sid):
     """The tag that marks a real coordinator note (#245): a page or file cannot know the session's random id.
     #408 (22 Dec 2026): it was new per run, but a resumed session keeps the system prompt of its FIRST run, so
     each later run saw a wrong tag on real notes. One tag per session: the same in the old prompt and the hook.
-    ponytail: sessions that started before this fix keep the mismatch until their next hand-off."""
+    ponytail: sessions that started before this fix keep the mismatch until their next hand-off or compaction."""
     return hashlib.sha256(f"relay note tag {sid}".encode()).hexdigest()[:12]
 
 
