@@ -2051,8 +2051,10 @@ HEB_RE = re.compile(r"[\u0590-\u05FF]")
 LIST_ITEM_RE = re.compile(r"[\s\u200e\u200f\u202a-\u202e]*(\d+[.)]|[-\u2022*])\s")  # RTL marks before "1."
 
 
-def mostly_heb(s):  # by letters: one quoted Hebrew word does not make an English note Hebrew (#408 review F1)
-    return 2 * len(HEB_RE.findall(s)) > len(re.findall(r"[^\W\d_]", s))
+def is_heb(s):
+    """By letters: one quoted Hebrew word does not make an English note Hebrew (#408 review F1). A third is enough:
+    English names, links and quotes fill Hebrew text (22 Dec 2026)."""
+    return 3 * len(HEB_RE.findall(s)) > len(re.findall(r"[^\W\d_]", s))
 
 
 def loose_join(note, after, before=()):
@@ -2062,12 +2064,12 @@ def loose_join(note, after, before=()):
     text after the block. Scored 7/7 leaks, 0/13 owner texts on the 15 Nov-15 Dec cases.
     #408 (21 Dec 2026): a note as the LAST thing still leaked. Owner text `before` the marker, or a @@SKIP
     (nothing is meant for the owner), counts too; then a list anywhere in the block is enough.
+    22 Dec 2026: the script is read from the whole block: one item full of English names made a Hebrew list leak.
     ponytail: a Hebrew note with a Hebrew owner list right under it is still swallowed; the owner then
     sees '(N lines went to ...)', so it is never silent."""
-    nxt = after[0] if after else ""
-    if not nxt.strip() or nxt.lstrip().startswith("@@") or mostly_heb(note) != mostly_heb(nxt):
-        return False
     end = next((k for k, x in enumerate(after) if not x.strip() or x.lstrip().startswith("@@")), len(after))
+    if not end or is_heb(note) != is_heb("\n".join(after[:end])):
+        return False
     owner = lambda part: any(x.strip() and not x.lstrip().startswith("@@") for x in part)
     if owner(after[end:]):
         block = after[:1]

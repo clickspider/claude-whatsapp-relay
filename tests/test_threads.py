@@ -96,13 +96,20 @@ class ThreadTests(unittest.TestCase):
             (f"{he}\n\n@@THREAD: דירה | למצוא דירה.\n1. מחירים\n2. אזור", 2),
             ("@@TO #385: New rules from the group.\n1. a\n2. b\nAdd these.\n\n@@SKIP", 3),  # 19 Dec: nothing for the owner
             ("@@SKIP\n@@TO #385: New rules.\n1. a", 1),
-            (f"{he}\n\n@@TO #386: make the group agent proactive.\n1. Say \"לא בדקתי\" where you did not check.\n2. b", 2)]  # 18 Dec
+            (f"{he}\n\n@@TO #386: make the group agent proactive.\n1. Say \"לא בדקתי\" where you did not check.\n2. b", 2),  # 18 Dec
+            # 22 Dec 08:21: a Hebrew list full of English names and quotes
+            (f"{he}\n\n@@TO #402: Danny ענה הבוקר, וההצעה שלו היא יום חמישי.\n1. המשרד עובד עם Realworks, חבילה מלאה עם workflow, "
+             "\"a lot of clicks\". לדברי Danny, Realworks ישיקו \"an api to claude in q2\".\n2. בדוק היום מול מקורות: Housapp, והחיבור של "
+             "Realworks ל-Claude.\n3. עדכן את דף הפגישה לעמוד אחד.\n\n@@TO #406: שני עדכונים:\n1. א", 3),
+            # the note line itself has more English letters than Hebrew ones (21 Dec 22:45)
+            (f"{he}\n\n@@TO #408: דניאל הצביע בסקר \"Relay: install #408\". הפעל את `apply.sh`.\n1. הפעל פעם אחת\n2. דווח", 2)]
         for t, k in joins:
             moved = []
             rest, notes = relay.take_thread_markers(t, moved)
             self.assertEqual((moved, len(notes[0][2].splitlines())), ([(0, k)], k + 1), t)
             self.assertNotIn("\n1. ", rest)
         stays = [f"{he}\n\n@@TO #5: done.\n1. ההשוואה מוכנה\n2. ב",  # other script
+                 f"{he}\n\n@@TO #5: done, log it.\n1. FiveTimesFaster, PostHog: מוכן\n2. ההשוואה מוכנה, ואפשר להחליט",  # 22 Dec
                  f"{he}\n\n@@TO #5: סגור.\nרשמתי את האימון.",  # no list: may be the owner's line
                  f"{he}\n\n@@TO #5: סגור.\n\n1. א\n2. ב",  # a blank line ends the note
                  f"{he}\n\n@@TO #5: סגור.\nרשמתי.\n1. א\n\nעוד משהו?",  # owner text after: only line 1 counts
