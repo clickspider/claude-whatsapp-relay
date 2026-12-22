@@ -989,7 +989,24 @@ def voice_parts(wav, tmp):
     return parts
 
 
+PARTIAL = "[This transcript may be incomplete: the speech-to-text got stuck and repeated itself.]"
+
+
+def stuck(text):
+    """Did whisper get stuck? The same words 3 or more times in a row, 18 words or more in all. In 547 real notes
+    this found 7 loops (22 Dec 2026, #413); one of them hid 150 seconds of speech."""
+    w = re.findall(r"\w+", text.lower())
+    for n in range(1, min(100, len(w) // 3) + 1):
+        run = 0
+        for i in range(n, len(w)):
+            run = run + 1 if w[i] == w[i - n] else 0
+            if run >= max(2 * n, 18 - n):
+                return True
+    return False
+
+
 def transcribe(path):
+    """The text of a voice note. PARTIAL at its end = whisper got stuck twice, so words can be missing."""
     p = CFG["paths"]
     with tempfile.TemporaryDirectory() as tmp:
         wav = os.path.join(tmp, "in.wav")
@@ -1000,9 +1017,22 @@ def transcribe(path):
             prompt = ["--prompt", p["whisper_prompt_he"], "--carry-initial-prompt"] if hebrew and p["whisper_prompt_he"] else []
             # errors="replace": whisper can print half a Hebrew letter. Strict decoding lost the whole note (#413)
             model, lang = (p["whisper_model_he"], "he") if hebrew else (p["whisper_model"], p["whisper_language"])
-            # check=True: a whisper that dies halfway is a failure, never half a note that looks whole
-            return subprocess.run([p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + prompt, check=True,
-                                  capture_output=True, text=True, errors="replace", timeout=600).stdout.strip()
+            # -mc 0: no memory of the text before, so one repeated line never becomes a loop (#413). It also drops
+            # the prompt (names), so the Hebrew model gets it only when it got stuck.
+            tries = [prompt or ["-mc", "0"], ["-mc", "0", "-et", "2.8"]]  # -et: whisper itself sees a loop sooner
+            best = None
+            for extra in tries:
+                # check=True: a whisper that dies halfway is a failure, never half a note that looks whole
+                text = subprocess.run([p["whisper_cli"], "-m", model, "-f", f, "-nt", "-l", lang] + extra, check=True,
+                                      capture_output=True, text=True, errors="replace", timeout=600).stdout.strip()
+                if not stuck(text):
+                    return text
+                print(f"whisper got stuck ({' '.join(extra)[:20]})", flush=True)
+                best = max(best or text, text, key=lambda t: len(set(t.split())))  # the one with more of the note
+            partial.append(f)
+            return best
+
+        partial = []
 
         parts = None
         if p["whisper_language"] == "auto" and os.path.isfile(p["whisper_model_he"]):
@@ -1017,7 +1047,7 @@ def transcribe(path):
             text = run(wav, False)
     for wrong, right in p["whisper_fixes"].items():  # words whisper keeps mishearing
         text = re.sub(rf"\b{re.escape(wrong)}\b", right, text)
-    return text.strip()
+    return text.strip() + (f"\n{PARTIAL}" if partial else "")
 
 
 def last_own(chat, n=1):
@@ -1657,6 +1687,27 @@ def keep_media(path):
     return dest
 
 
+UNREAD = "that the relay could not read."  # in the line of owner_prep
+UNREAD_NOTE = ("(The relay could not read something in this turn. When your answer says so, or when you read the file "
+               "yourself, add a line '@@TOLD'. Without that line the relay itself says that it did not come through.)\n\n")
+TOLD_RE = re.compile(r"^[^\S\n]*@@TOLD\b.*$\n?", re.M)
+_unread_told = set()  # message IDs of a thread's unread notes the owner already heard about
+
+
+def tell_unread():
+    """Code, not the coordinator's memory: the owner always hears that a note or file did not come through (#413).
+    In the language of the last text the owner wrote."""
+    try:
+        c = db("messages.db")
+        row = c.execute("SELECT content FROM messages WHERE chat_jid = ? AND NOT is_from_me AND content <> '' "
+                        "AND COALESCE(media_type, '') = '' ORDER BY timestamp DESC LIMIT 1", (OWNER,)).fetchone()
+        c.close()
+    except (sqlite3.Error, KeyError):
+        row = None
+    send_text(OWNER, "לא הצלחתי לקרוא את ההקלטה או הקובץ האחרון. אפשר לשלוח שוב?" if row and re.search(r"[֐-׿]", row[0])
+              else "I could not read your last voice note or file. Can you send it again?")
+
+
 def owner_prep(msg_id, text, media_type):
     """One owner message -> (prompt text, wants voice). A file or voice note that cannot be read becomes a
     line with its path and the reason, so Claude knows it came (22 Dec 2026: a lost note left only an error)."""
@@ -1676,7 +1727,7 @@ def owner_prep(msg_id, text, media_type):
         if why or not path or (media_type == "audio" and not text):
             why = why or ("no words found in it" if path else "the bridge gave no file")
             print(f"{owner_now():%H:%M} {media_type} {msg_id} not read: {why}", flush=True)
-            note = (f"[{CFG['owner']['name']} sent a {media_type} that the relay could not read. "
+            note = (f"[{CFG['owner']['name']} sent a {media_type} {UNREAD} "
                     f"File: {path or 'not downloaded'}. Message ID: {msg_id}. Reason: {why}. Try to read the file "
                     "yourself. If you cannot, say in one simple sentence that this file or voice note did not come "
                     "through, without the technical error.]")
@@ -1684,6 +1735,8 @@ def owner_prep(msg_id, text, media_type):
         if media_type == "audio":
             voice = True
             text = "(voice note, transcribed) " + text  # see INPUT in the system prompt
+            if text.endswith(PARTIAL):
+                text += f" [The recording: {path}]"
         else:
             path = keep_media(path)
             text = f"[{CFG['owner']['name']} sent a {media_type}: {path}]\n{text}".strip()
@@ -1727,12 +1780,16 @@ def owner_turn(msg_id, text, media_type, batch=None):
         (f"THREAD NEWS (since your last turn):\n{news}\n\n" if news else "")
     # The marker lets the daylog readers (night-draft.py) split the owner's words from the thread news.
     head += f"{CFG['owner']['name']} SAYS:\n" if head else ""
-    head = (NIGHT_TURN if night else "") + (CUT_NOTE if cut else "") + head  # never inside the owner's own words (daylog, main log)
+    unread = any(UNREAD in p for p, _ in preps)
+    head = (NIGHT_TURN if night else "") + (CUT_NOTE if cut else "") + (UNREAD_NOTE if unread else "") + head  # never inside the owner's own words (daylog, main log)
     answer, emoji = take_react(apply_fixes(OWNER, ask_owner_claude(head + text)))
     if emoji not in REACT_EMOJI and threads_on and take_thread_markers(take_drafts(answer)[0])[1]:  # what dispatch reads (review R2-1)
         emoji = "👀"  # #232 (owner 19 Nov 12:37): work handed to a thread gets 👀 in code, never only by memory;
         # #395 review F1: a free emoji (🔎, ⏳) on a hand-off is replaced too, or the 👀->✅ swap never comes
     pick_react(OWNER, emoji)
+    told, answer = TOLD_RE.search(answer), TOLD_RE.sub("", answer).strip()
+    if unread and not told:  # before the answer: a crash in between can only say it twice, never lose it
+        tell_unread()
     coordinator_send(answer, text, voice=voice, refs=refs)
     if news and not night:
         main_mark("coordinator", upto)
@@ -2832,6 +2889,9 @@ def thread_route(msg_id, text, media_type):
     def turn():
         prep = owner_prep(msg_id, text, media_type)
         if prep:
+            if UNREAD in prep[0] and msg_id not in _unread_told:  # a thread never writes to the owner itself
+                _unread_told.add(msg_id)
+                tell_unread()
             threads_db(n, state="working")  # a message to a closed thread opens it again
             main_log(f"{CFG['owner']['name'].upper()} to #{n}", prep[0])
             thread_run(n, f"{CFG['owner']['name']} SAYS: {prep[0]}")

@@ -43,11 +43,11 @@ class BadBytes(unittest.TestCase):
                 self.assertEqual(relay.transcribe(wav), "before 5\ufffd after")
             log.assert_not_called()  # the language split itself worked, no fallback
 
-    def prompt_of(self, **fakes):
+    def prompt_of(self, answer="@@TOLD\nok", told=0, **fakes):
         sent, asked = [], []
         with mock.patch.multiple(relay, send_text=lambda chat, text, *a, **k: sent.append(text), quoted_text=lambda *a: "",
                                  owner_now=relay.datetime.datetime.now, print=lambda *a, **k: None, create=True,
-                                 ask_owner_claude=lambda p: asked.append(p) or "@@SKIP", **fakes), \
+                                 ask_owner_claude=lambda p: asked.append(p) or answer, **fakes), \
                 mock.patch.dict(relay.CFG, {"owner": {**relay.CFG.get("owner", {}), "name": "Sam", "voice_replies": False},
                                             "threads": {**relay.CFG.get("threads", {}), "enabled": False}}):
             try:
@@ -56,7 +56,9 @@ class BadBytes(unittest.TestCase):
                 if not asked:
                     raise
         self.assertEqual(len(asked), 1)
-        self.assertFalse([s for s in sent if "RuntimeError" in s or "not read" in s])  # no technical error to the owner
+        self.assertIn("@@TOLD", asked[0])
+        self.assertEqual(sum("send it again" in s for s in sent), told)
+        self.assertFalse([s for s in sent if "RuntimeError" in s or "not downloaded" in s])  # no technical error to the owner
         self.assertIn("ANSWER: Send", asked[0])  # the message sent with it is not lost
         return asked[0]
 
@@ -94,6 +96,26 @@ class BadBytes(unittest.TestCase):
         self.assertIn("could not read", text)
         self.assertTrue(text.endswith("\nis this the right one?"))
         self.assertFalse(voice)
+
+    def test_the_owner_hears_about_an_unread_note_when_claude_does_not_say_it(self):
+        gone = {"download": lambda *a: None}
+        self.prompt_of("@@SKIP", told=1, **gone)
+        self.prompt_of("Here is your answer.", told=1, **gone)
+        self.prompt_of("Your voice note did not come through.\n@@TOLD", told=0, **gone)
+
+    def test_a_note_to_a_thread_that_cannot_be_read(self):
+        ran, said = [], []
+        db = lambda n=None, **k: {"7": {"state": "review"}}
+        with mock.patch.multiple(relay, threads_db=db, download=lambda *a: None, quoted_text=lambda *a: "",
+                                 owner_now=relay.datetime.datetime.now, print=lambda *a, **k: None, main_log=lambda *a: None,
+                                 thread_run=lambda n, p: ran.append(p), tell_unread=lambda: said.append(1), _unread_told=set(),
+                                 with_feedback=lambda c, m, s, fn: fn(), enqueue_job=lambda k, fn, d: fn(), create=True), \
+                mock.patch.dict(relay.CFG, {"owner": {**relay.CFG.get("owner", {}), "name": "Sam"},
+                                            "threads": {**relay.CFG.get("threads", {}), "enabled": True}}):
+            for _ in range(2):  # the second = the same job again
+                relay.thread_route("m1", "#7 look at this", "image")
+        self.assertEqual((len(ran), len(said)), (2, 1))
+        self.assertIn("could not read", ran[0])
 
     def test_a_cut_character_in_the_transcript_never_stops_the_owner_chat(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):

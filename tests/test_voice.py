@@ -21,7 +21,7 @@ def voice_arg(args):
 
 class TranscribeTests(unittest.TestCase):
     """Fake 20 s note with one pause at 10 s. lang(span_seconds, index) gives the detected language."""
-    def run_it(self, langs, he_model=True, fixes=None, prompt="", fail_detect=False):
+    def run_it(self, langs, he_model=True, says=None, fixes=None, prompt="", fail_detect=False):
         calls = []
 
         def fake_run(args, **kw):
@@ -41,6 +41,8 @@ class TranscribeTests(unittest.TestCase):
                 del langs[:n]
                 return SimpleNamespace(stdout="", stderr="".join(
                     f"auto-detected language: {x} (p = 0.95)\n" for x in answers))
+            if says:
+                return SimpleNamespace(stdout=says.pop(0), stderr="")
             return SimpleNamespace(stdout=f" {'HE' if args[args.index('-m') + 1] == he else 'MAIN'} VNs\n", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +67,7 @@ class TranscribeTests(unittest.TestCase):
         self.assertEqual(text, "MAIN VNs")
         self.assertEqual(runs[0][runs[0].index("-l") + 1], "auto")
         self.assertNotIn("--prompt", runs[0])
+        self.assertEqual(runs[0][runs[0].index("-mc") + 1], "0")  # no loops (#413)
 
     def test_mixed_note_keeps_both_languages_in_order(self):
         # first pass he, en; second pass (2 halves on each side) puts the switch at the pause
@@ -80,6 +83,31 @@ class TranscribeTests(unittest.TestCase):
         text, runs = self.run_it(["he"], he_model=False)
         self.assertEqual(text, "MAIN VNs")
         self.assertEqual(len(runs), 1)
+
+    LOOP = "First part. " + "And you can check the flow of an agent. " * 9
+
+    def test_a_loop_runs_again_without_memory(self):
+        for lang, first in (("he", "--prompt"), ("en", "-mc")):
+            text, runs = self.run_it([lang] * 2, says=[self.LOOP, "First part. The whole rest."], prompt="Tim")
+            self.assertEqual(text, "First part. The whole rest.")
+            self.assertEqual(len(runs), 2)
+            self.assertIn(first, runs[0])
+            self.assertEqual(runs[1][-4:], ["-mc", "0", "-et", "2.8"])
+
+    def test_a_second_loop_is_marked_and_keeps_the_fuller_text(self):
+        text, runs = self.run_it(["en"] * 2, says=["Much more of the real note here. " + self.LOOP, self.LOOP])
+        self.assertEqual(len(runs), 2)
+        self.assertTrue(text.startswith("Much more"))
+        self.assertTrue(text.endswith(relay.PARTIAL))
+
+    def test_what_counts_as_stuck(self):
+        for t in (self.LOOP, "so like there is the bread " * 5, "it just feels a bit blurry and meshed together " * 3,
+                  "I want peace. " * 20, "לא יודע מה " * 7, "no " * 20):
+            self.assertTrue(relay.stuck(t), t)
+        for t in ("", "no no no no", "זה לא זה לא זה לא זה לא", "worse and worse and worse and", "ha " * 10,
+                  "I like it a lot, I really do. I like it a lot, I really do.",
+                  " ".join(f"word{i % 40}" for i in range(100))):
+            self.assertFalse(relay.stuck(t), t)
 
     def test_fix_whole_word_only(self):
         text, _ = self.run_it(["he", "he"], fixes={"VNs": "Kubernetes", "V": "X"})
