@@ -1,6 +1,6 @@
 """#245: a note for a busy thread reaches its running run (hook inbox), is never run twice, and an apply
 is not starved by thread runs. Run: python3 -m unittest discover tests"""
-import json, os, subprocess, sys, time, unittest
+import json, os, re, subprocess, sys, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -199,6 +199,41 @@ class ApplyHold(unittest.TestCase):
         a = args[0]
         tag = json.loads(a[a.index("--settings") + 1])["hooks"]["Stop"][0]["hooks"][0]["command"].split()[-1]
         self.assertIn(f"NEW NOTE FOR THIS THREAD [relay {tag}]", a[a.index("--append-system-prompt") + 1])
+
+    def test_the_note_tag_stays_the_same_in_one_session(self):
+        # #408, 21 Dec 2026: a resumed session keeps its FIRST system prompt, so a tag per run never matched again
+        relay.threads_db("4", title="x", state="working", sid="", last="")
+        seen, big, fail = [], [False], [False]
+
+        def run(a, *_):
+            sid = a[-1]
+            prompt = re.search(r"\[relay ([0-9a-f]{12})\]", a[a.index("--append-system-prompt") + 1]).group(1)
+            hooks = json.loads(a[a.index("--settings") + 1]).get("hooks")
+            hook = hooks["Stop"][0]["hooks"][0]["command"].split()[-1] if hooks else None  # None = the hand-off run
+            seen.append((a[-2], sid, prompt, hook))
+            if fail[0] and hook:
+                raise relay.ClaudeLimit(None, None)
+            return mock.Mock(stdout="ok\n@@STATE: review", stderr="")
+        with mock.patch.object(relay, "run_claude", run), \
+                mock.patch.dict(relay.CFG["owner"], max_context_tokens=100), \
+                mock.patch.object(relay, "context_tokens", lambda sid: 200 if big[0] else 0):
+            relay.thread_run("4", "go")
+            relay.thread_run("4", "more")
+            big[0] = fail[0] = True
+            with self.assertRaises(relay.ClaudeLimit):
+                relay.thread_run("4", "hand off, then the limit")  # the new session never ran: back to the old one
+            big[0] = fail[0] = False
+            relay.thread_run("4", "again")
+            big[0] = True
+            relay.thread_run("4", "hand off")
+        first = {}  # what each session's system prompt says for good
+        for how, sid, prompt, hook in seen:
+            first.setdefault(sid, prompt)
+            self.assertIn(hook, (None, first[sid]), seen)
+        self.assertEqual([x[0] for x in seen], ["--session-id", "--resume", "--resume", "--session-id",
+                                                "--resume", "--resume", "--session-id"])
+        self.assertEqual(len(set(first.values())), len(first))  # another session, another tag
+
 
 
 if __name__ == "__main__":

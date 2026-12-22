@@ -5,7 +5,7 @@ thread while it worked, so it never reports "waiting for X" after X arrived.
 The relay writes each queued note as <inbox>/<job key>.md (thread_job) and starts the run with
   PostToolUse -> thread_inbox.py <inbox> <tag>   new notes go in as extra context after the tool step
   Stop        -> thread_inbox.py <inbox> <tag>   new notes block the stop, so the run goes on with them
-<tag> is the run's random tag; its system prompt trusts only a block with that tag (relay.py INBOX_RULE).
+<tag> is the session's tag (relay.py note_tag); its system prompt trusts only a block with that tag (relay.py INBOX_RULE).
 A note handed over here is renamed to <name>.taken; its queued job sees that and does not run it
 again (relay.py inbox_take). Plain code, stdlib only, never fails the run: any error = no note."""
 import json

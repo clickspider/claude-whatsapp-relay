@@ -496,7 +496,7 @@ def owner_args(cfg, sid, new, extra_prompt="", extra_dirs=(), effort=None, model
     """extra_prompt/extra_dirs/effort/model: a thread run (see [threads]) gets its rules, the thread logs,
     its own effort and its own model. effort None = owner.effort; model "" = the CLI default.
     inbox: the thread's note folder (#245): hooks hand the run the notes that come in while it works, marked
-    with this run's random tag (INBOX_RULE)."""
+    with this session's tag (note_tag, INBOX_RULE)."""
     o, d = cfg["owner"], cfg["danger"]
     allow, deny, dirs = list(o["allowed_tools"]), list(o["denied_tools"]), list(o["extra_dirs"]) + list(extra_dirs)
     if d["protect_sensitive_paths"]:
@@ -2466,15 +2466,22 @@ def apply_hold():
         time.sleep(5)
 
 
+def note_tag(sid):
+    """The tag that marks a real coordinator note (#245): a page or file cannot know the session's random id.
+    #408 (22 Dec 2026): it was new per run, but a resumed session keeps the system prompt of its FIRST run, so
+    each later run saw a wrong tag on real notes. One tag per session: the same in the old prompt and the hook.
+    ponytail: sessions that started before this fix keep the mismatch until their next hand-off."""
+    return hashlib.sha256(f"relay note tag {sid}".encode()).hexdigest()[:12]
+
+
 def thread_run(n, prompt):
     t, task = threads_db()[n], prompt  # task: the prompt before the context below is put in front
     with _tlock:
         if not _tsem:
             _tsem.append(threading.BoundedSemaphore(CFG["threads"]["max_parallel"]))
     thread_log(n, CFG["owner"]["name"].upper(), prompt)
-    tag = uuid.uuid4().hex[:12]  # #245: a page or file cannot know it, so it cannot pose as a note
-    rules = THREAD_RULES.format(n=n, title=t["title"], logs=st("threads"), lock=st("threads/.lock")) + \
-        INBOX_RULE.format(tag=tag) + (MAIL_FILES if CFG["mail"]["enabled"] else "")
+    rules = lambda sid: (THREAD_RULES.format(n=n, title=t["title"], logs=st("threads"), lock=st("threads/.lock"))
+                         + INBOX_RULE.format(tag=note_tag(sid)) + (MAIL_FILES if CFG["mail"]["enabled"] else ""))
     sid, new = t.get("sid") or str(uuid.uuid4()), not t.get("sid")
     ctx = main_since(n, is_own(n))
     if ctx:
@@ -2486,7 +2493,7 @@ def thread_run(n, prompt):
         with _tsem[0]:  # max_parallel runs at once; the others wait their turn
             apply_hold()  # inside: a run that waited for a slot also waits for the apply (review F4)
             if not new and limit and context_tokens(sid) > limit:  # big session: hand off, start fresh
-                note = run_claude(owner_args(CFG, sid, False, rules, [st("threads")], effort, model), folder,
+                note = run_claude(owner_args(CFG, sid, False, rules(sid), [st("threads")], effort, model), folder,
                                   HANDOFF_PROMPT).stdout.strip()
                 thread_log(n, "HANDOFF (new session)", note)
                 sid, new = str(uuid.uuid4()), True
@@ -2496,7 +2503,8 @@ def thread_run(n, prompt):
             if dec:
                 prompt = f"DECISIONS (newest last; a newer one wins):\n{dec}\n\n{prompt}"
             threads_db(n, sid=sid)  # saved first: a run stopped by an update goes on in this session
-            r = run_claude(owner_args(CFG, sid, new, rules, [st("threads")], effort, model, inbox_dir(n), tag), folder, prompt)
+            r = run_claude(owner_args(CFG, sid, new, rules(sid), [st("threads")], effort, model, inbox_dir(n),
+                                      note_tag(sid)), folder, prompt)
     except StopRun:  # /stop already set the thread's state
         inbox_untake(n)  # stop_runs removed the stopped notes first: only notes sent after the /stop come back (r2-1)
         raise
