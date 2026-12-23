@@ -47,13 +47,13 @@ class ConfigTests(unittest.TestCase):
             self.assertIn(f"Edit(/{relay.HERE}/**)", perms["deny"])           # no self-edit
             self.assertFalse(any("hooks" in a for a in perms["allow"]))
 
-    def test_cut_seconds_must_be_a_number(self):  # #424 review F6
+    def test_join_seconds_must_be_a_number(self):  # #424 review F6
         with tempfile.TemporaryDirectory() as tmp:
             cfg = relay.load_config(write_cfg(tmp))
-            self.assertEqual(cfg["owner"]["cut_seconds"], 15)
+            self.assertEqual(cfg["owner"]["join_seconds"], 15)
             for bad in ("15", -1, True):
-                cfg["owner"]["cut_seconds"] = bad
-                self.assertTrue(any("cut_seconds" in e for e in relay.validate(cfg)[0]), bad)
+                cfg["owner"]["join_seconds"] = bad
+                self.assertTrue(any("join_seconds" in e for e in relay.validate(cfg)[0]), bad)
 
     def test_agent_is_always_restricted(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,9 +29,10 @@ new_session_hour = 4
 max_context_tokens = 500000
 # Messages you send within this many seconds get ONE answer.
 batch_seconds = 8
-# A newer message cuts an answer Claude is working on for less than this many seconds, once per message: the
-# next turn answers all of them. After that the answer goes out first, then the newer message. 0 = never cut.
-cut_seconds = 15
+# A message you send while Claude works goes into the running turn, after its current tool step. When the answer is
+# just ready: a turn younger than this many seconds still takes the message in and answers all at once; an older
+# turn sends its answer first and the message gets the next turn. 0 = the ready answer always goes out first.
+join_seconds = 15
 # Where files you send (photos, PDFs, documents) are copied, so they land in your folder.
 # Relative to `folder`, e.g. "_inbox/whatsapp". "" = leave them in the bridge's media folder. LOW.
 media_dir = ""
