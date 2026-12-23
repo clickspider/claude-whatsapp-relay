@@ -431,12 +431,32 @@ WAIT_RULE = (
     "message AFTER your turn ends. So never wait in the foreground for the relay (its restart, its "
     "PID, a reply, a later message or an inbox note being sent): it deadlocks the chat until the "
     "timeout. If something must happen later or after a restart, start it detached "
-    "('nohup <script> >/dev/null 2>&1 &'), say so in your reply and end your turn. Waiting for a "
-    "build, test or download that finishes on its own is fine. A detached job whose end matters (a long "
-    "run the owner waits for): start it as 'nohup python3 -I " + os.path.dirname(os.path.abspath(__file__))
+    "('nohup <script> >/dev/null 2>&1 &'), say so in your reply and end your turn. A build, test or "
+    "download of your own that takes up to about 5 minutes: wait for it; your own subagents too, however long. "
+    "A longer job, or a file or deploy that another thread or a website must finish first: never sleep or poll "
+    "for it, because the run has a time limit. First finish the work that does not depend on it, then let "
+    "watch_job.py wait, say in line 1 what you wait for and end your turn. The owner's answer or vote needs no "
+    "watcher: it comes back to you as a note. A detached job whose end matters (a long "
+    "run the owner waits for; for a file, the command is a small loop that ends when the file is there, or with exit 1 after a time limit you set): start it as 'nohup python3 -I " + os.path.dirname(os.path.abspath(__file__))
     + "/scripts/watch_job.py \"<#n title>\" --run <log file> --config {config} -- <command> >/dev/null 2>&1 &' "
     "(one already running: 'watch_job.py \"<#n title>\" <pid> [<log file>] --config {config}'); when it ends, the coordinator gets one "
     "'🔔 job' line as THREAD NEWS.")
+
+# 21-23 Dec 2026 (#419): "136 hours, 11 weeks of evenings" counted Claude's work as the owner's hours.
+TIME_RULE = (
+    "\nTIME: when you estimate how long work takes, keep three numbers apart: Claude's own time, the owner's own "
+    "time, and waiting (test runs, other people, payment). Never merge them into one number of hours. Say for each "
+    "if it is measured, calculated or a guess; no basis = 'not estimated'. With a date, say which of the three decides it.")
+
+# 19 Dec 2026 (#419): the owner understood none of the questions and polls of a three-decision message.
+QUESTION_RULE = (
+    "\nQUESTIONS: a question to the owner must be clear to someone who read nothing else: in everyday words, what "
+    "it is about, what happens on yes, what it costs, and your pick, in a few short lines. No thread numbers, file "
+    "names or our own work words, but an OK to delete, send, publish or pay always names the exact thing, recipient "
+    "and amount. When you write to the owner and several decisions each need explaining (money, "
+    "health, a contract): ask only the first (the most urgent), name the others in one line, and ask the next one after the answer. "
+    "Simple yes/no questions may go together. "
+    "A thread gives the coordinator all its questions at once.")
 
 # 5 Nov 2026: a store agent forwarded an English note to an Israeli shop as is, and a thread reported in Dutch.
 LANGUAGE_RULE = (
@@ -483,7 +503,7 @@ def owner_system(cfg):
              "them on the real site.")
     base += react_prompt(cfg)
     base += WAIT_RULE.replace("{config}", cfg.get("config_path") or "relay.config.toml")
-    base += LANGUAGE_RULE
+    base += TIME_RULE + QUESTION_RULE + LANGUAGE_RULE
     if cfg["threads"]["enabled"]:
         base += coordinator_rules(cfg)
     voice = owner_voice(cfg)
@@ -2096,7 +2116,9 @@ CONTACT_RULES = (
 THREAD_RULES = (
     "\nTHREAD: you work on ONE thread (#{n}: {title}) of the owner's project. Other sessions handle "
     "the main chat and the other threads. Work until the task is done or you need the owner. Reply "
-    "only with the result, a blocker, or a decision the owner must make. Keep it short. The logs of "
+    "only with the result, a blocker, or a decision the owner must make. Keep the report under about 150 "
+    "words: the result, what the owner must decide, what you did not check. Details go in the project's own "
+    "file; name its path. Only the owner's questions, written out in full, and exact text that someone must use word for word may make it longer. The logs of "
     "all threads are in {logs} (one file per thread number): read them when another thread matters. "
     "A prompt may start with MAIN CHAT: what the owner, the coordinator and the other threads said "
     "since your last turn. The newest decision counts, also when it changes your earlier work: say "
@@ -2106,7 +2128,7 @@ THREAD_RULES = (
     "just before you change it, keep one file per topic (change the existing file, never make a "
     "second version), and run scripts that change files (spreadsheets, git) as "
     "'lockf -t 300 {lock} <command>'. Your run ends with your reply and nothing keeps running after "
-    "it: finish all work, also any agents you start, before you reply. "
+    "it, except a job under watch_job.py: finish all work, also any agents you start, before you reply. "
     "PLAN AND SPLIT (owner's rule, saves tokens): start each new task with a short plan for yourself (not "
     "in the reply): a to-do list with the cheapest model that can do each task. Give each task to a "
     "subagent (Agent tool) with an explicit model: haiku for plain lookups, file moves, renders, running "
