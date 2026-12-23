@@ -2963,7 +2963,7 @@ def open_asks():
 
 def ask_list():
     """The open questions for the top of an owner turn, newest last, with the short id @@ANSWERED takes."""
-    if not CFG["ui"]["polls"]:
+    if not CFG.get("ui", {}).get("polls"):
         return ""
     rows = [f"[{k[-6:]}] {' '.join(r['question'].split())[:120]}" for k, r in open_asks().items()]
     more = f"; {len(rows) - ASKS_SHOWN} older ones not shown" if len(rows) > ASKS_SHOWN else ""
