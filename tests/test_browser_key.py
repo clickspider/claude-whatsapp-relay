@@ -1,5 +1,5 @@
 """#386: agent browser = true -> --chrome + a fixed READ-ONLY Comet tool list; a gate key; off by default."""
-import io, json, os, subprocess, sys, tempfile, unittest
+import io, json, os, shlex, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -71,6 +71,18 @@ class BrowserKey(unittest.TestCase):
         self.assertEqual(json.loads(args[args.index("--settings") + 1])["hooks"]["PostToolUse"][0]["matcher"],
                          "mcp__claude-in-chrome__.*")
         self.assertNotIn("hooks", json.loads(self.args("")[self.args("").index("--settings") + 1]))
+
+    def test_tab_topic_hook_only_when_the_helper_exists(self):
+        hooks = lambda x: json.loads(x[x.index("--settings") + 1])["hooks"]
+        with tempfile.NamedTemporaryFile(suffix=" t.py") as f, mock.patch.object(relay, "TAB_TOPIC", f.name):
+            h = hooks(self.args("browser = true\n"))
+            off = self.args("")
+        self.assertEqual(len(h["PreToolUse"]), 1)  # never before a call: it cannot allow or block anything
+        self.assertIn("browser_guard.py", h["PostToolUse"][0]["hooks"][0]["command"])
+        self.assertEqual(shlex.split(h["PostToolUse"][1]["hooks"][0]["command"])[-3:], [f.name, "--agent", "carl"])
+        self.assertNotIn("hooks", json.loads(off[off.index("--settings") + 1]))
+        with mock.patch.object(relay, "TAB_TOPIC", "/nonexistent/t.py"):
+            self.assertEqual(len(hooks(self.args("browser = true\n"))["PostToolUse"]), 1)
 
     def test_validate_unrestricted_and_bad_sites(self):
         with tempfile.TemporaryDirectory() as tmp:

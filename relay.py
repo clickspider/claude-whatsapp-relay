@@ -534,6 +534,8 @@ def inbox_hooks(inbox, tag=""):
 
 
 BROWSER_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "browser_guard.py")
+# #421: optional local helper that names the browser tab group by topic. Not there = the group stays "Claude".
+TAB_TOPIC = os.path.expanduser("~/projects/claude-tab-topics/tab_topic.py")
 
 
 def browser_sites(a):
@@ -594,7 +596,11 @@ def agent_args(cfg, a, sid, new):
         guard = " ".join([shlex.quote(sys.executable), "-I", shlex.quote(BROWSER_GUARD), "--state", shlex.quote(state)]
                          + [shlex.quote(x) for x in browser_sites(a)])
         hook = [{"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": guard}]}]
-        settings["hooks"] = {"PreToolUse": hook, "PostToolUse": hook}
+        settings["hooks"] = {"PreToolUse": hook, "PostToolUse": list(hook)}
+        if os.path.isfile(TAB_TOPIC):  # its own entry: it only names the tab group, the guard stays as it is
+            name = " ".join(shlex.quote(x) for x in (sys.executable, "-I", TAB_TOPIC, "--agent", a["name"]))
+            settings["hooks"]["PostToolUse"].append({"matcher": "mcp__claude-in-chrome__(tabs_context_mcp|navigate)",
+                                                     "hooks": [{"type": "command", "command": name, "timeout": 5}]})
     if settings:
         args += ["--settings", json.dumps(settings)]
     voice = owner_voice(cfg) if agent_voice(a) else ""
