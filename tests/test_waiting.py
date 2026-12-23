@@ -15,6 +15,17 @@ class WaitRuleTests(unittest.TestCase):
             args = relay.owner_args(cfg, "s", True, extra_prompt="THREAD")
             self.assertIn("nohup", args[args.index("--append-system-prompt") + 1])
 
+    def test_time_question_and_report_rules(self):  # #419
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = relay.load_config(write_cfg(tmp, '[threads]\nenabled = true\n'))
+            for custom in ("", "My own prompt."):
+                cfg["owner"]["system_prompt"] = custom
+                text = relay.owner_system(cfg)
+                for part in ("never sleep or poll", "keep three numbers apart",
+                             "ask only the first"):
+                    self.assertIn(part, text)
+        self.assertIn("under about 150 words", relay.THREAD_RULES.format(n=1, title="t", logs="l", lock="k"))
+
 
 if __name__ == "__main__":
     unittest.main()
