@@ -601,7 +601,14 @@ def agent_args(cfg, a, sid, new):
         guard = " ".join([shlex.quote(sys.executable), "-I", shlex.quote(BROWSER_GUARD), "--state", shlex.quote(state)]
                          + [shlex.quote(x) for x in browser_sites(a)])
         hook = [{"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": guard}]}]
-        settings["hooks"] = {"PreToolUse": hook, "PostToolUse": hook}
+        settings["hooks"] = {"PreToolUse": hook, "PostToolUse": list(hook)}
+        # #421: optional helper in the state folder (or a link to it) that names the tab group by topic. Its own
+        # entry: the guard stays as it is. Not there = the group stays "Claude".
+        topic = os.path.join(cfg["paths"]["state_dir"], "tab_topic.py")
+        if os.path.isfile(topic):
+            name = " ".join(shlex.quote(x) for x in (sys.executable, "-I", topic, "--agent", a["name"]))
+            settings["hooks"]["PostToolUse"].append({"matcher": "mcp__claude-in-chrome__(tabs_context_mcp|navigate)",
+                                                     "hooks": [{"type": "command", "command": name, "timeout": 5}]})
     if settings:
         args += ["--settings", json.dumps(settings)]
     voice = owner_voice(cfg) if agent_voice(a) else ""
