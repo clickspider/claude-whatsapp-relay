@@ -2975,10 +2975,11 @@ def poll_finish(pid, **mark):
     together never both count (#423 review F1)."""
     with _poll_lock:
         data = load_state("polls.json")
-        if pid not in data or data[pid].get("done"):
+        if data.get(pid, {}).get("done"):
             return False
-        data[pid].update(mark, done=True)
-        write(st("polls.json"), json.dumps(data))
+        if pid in data:  # else pushed out of the newest 200 since the caller read it: that tap still counts (R2-1)
+            data[pid].update(mark, done=True)
+            write(st("polls.json"), json.dumps(data))
         return True
 
 

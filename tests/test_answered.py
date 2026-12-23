@@ -98,6 +98,16 @@ class Answered(unittest.TestCase):
         self.assertEqual(self.votes, ['ANSWER to "Joe?": Yes'])
         self.assertNotIn("closed", relay.polls()[A])
 
+    def test_a_tap_on_a_poll_that_just_fell_off_the_list_still_runs(self):  # review R2-1
+        real = relay.inflight
+        def late(key, rec=None):
+            if rec:
+                relay.write(relay.st("polls.json"), "{}")
+            return real(key, rec) if rec else real(key)
+        with Patch(inflight=late):
+            relay.on_vote("V1", O, "o", A, "Yes")
+        self.assertEqual(self.votes, ['ANSWER to "Joe?": Yes'])
+
     def test_a_failed_write_never_stops_the_answer(self):  # review F7
         def boom(*a, **k):
             raise OSError("disk full")
