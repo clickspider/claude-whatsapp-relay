@@ -465,7 +465,11 @@ def owner_system(cfg):
     if cfg["ui"]["polls"]:
         base += ("\nCHOICES: when you need a decision, add a line '@@ASK: <question> | <option> | <option>' "
                  "(2 to 12 options). It arrives as a WhatsApp poll. The vote comes back as your next message, "
-                 "'ANSWER: <option>'.")
+                 "'ANSWER: <option>'. The owner often answers in writing instead of a tap: then close the poll with a "
+                 "line '@@ANSWERED: <id> <id> | <the answer, or why it is no longer needed>', with the ids from OPEN "
+                 "POLLS at the top of the message. Also when a newer question replaced it. Not when they only ask "
+                 "something back. It only closes your own questions; an approval poll of the relay (mail, contact, "
+                 "config, ping, news) needs the owner's tap.")
     base += ("\nINPUT: several messages sent together are one task: a later correction wins over an earlier "
              "detail, and every separate ask gets an answer. A voice note comes as a transcript: names and "
              "numbers may be misheard, and the real ask may come at the end. Answer the clear parts and ask "
@@ -1792,7 +1796,7 @@ def owner_turn(msg_id, text, media_type, batch=None):
     t0 = time.time()  # 5 Nov 2026: read with peek, mark read only after the answer went out (a restart loses nothing)
     news, upto = main_since("coordinator", coordinator_own, peek=True, offset=True) if threads_on else ("", 0)
     head = (f"OPEN THREADS:\n{listing}\n\n" if listing else "") + \
-        (f"THREAD NEWS (since your last turn):\n{news}\n\n" if news else "")
+        (f"THREAD NEWS (since your last turn):\n{news}\n\n" if news else "") + ask_list()
     # The marker lets the daylog readers (night-draft.py) split the owner's words from the thread news.
     head += f"{CFG['owner']['name']} SAYS:\n" if head else ""
     unread = any(UNREAD in p for p, _ in preps)
@@ -1909,6 +1913,7 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
     answer, drafts = take_drafts(answer)
     answer, asks = take_asks(answer)
     answer = take_watchmail(answer)
+    answer = take_answered(answer)
     answer, contacts = take_contacts(answer)
     answer, configs = take_contacts(answer, CONFIG_RE)
     answer, pings = take_contacts(answer, PING_RE)
@@ -2704,14 +2709,14 @@ def _coordinator_digest():
     answer, _ = take_react(apply_fixes(OWNER, ask_owner_claude(
         head + DIGEST_PROMPT.format(name=CFG["owner"]["name"]) + (NIGHT_PROMPT if night else "")
         + (MORNING_PROMPT if _digest.pop("morning", False) and not night else ""))))
-    answer = TOLD_RE.sub("\n", answer).strip()  # before the checks for silence: it must not hide a @@SKIP
+    answer = take_answered(TOLD_RE.sub("\n", answer).strip())  # before the checks for silence: it must not hide a @@SKIP
     if night and not SKIP_RE.sub("", answer).strip():
         return digest_after_night()  # the news stays unread: the morning digest sends it
     items = [] if news.endswith(PAGE_CUT) else finished_items(news)  # one line per result, at its last piece
     if items and not SKIP_RE.sub("", answer).strip():  # delivery check: finished work never vanishes in a @@SKIP
         answer, _ = take_react(apply_fixes(OWNER, ask_owner_claude(
             head + DELIVERY_PROMPT.format(name=CFG["owner"]["name"], items="\n".join(f"- {i}" for i in items)))))
-        answer = TOLD_RE.sub("\n", answer).strip()
+        answer = take_answered(TOLD_RE.sub("\n", answer).strip())
         if not SKIP_RE.sub("", answer).strip():  # silence is a recorded choice, never a lost event
             main_log("COORDINATOR", "Chose silence (it already reached the owner) for: " + "; ".join(items))
             must = [i[len("🔔 mail: "):] for i in items if i.startswith("🔔 mail: ")]
@@ -2940,6 +2945,49 @@ def take_asks(text):
         else:
             keep.append(line)
     return "\n".join(keep).strip(), asks
+
+
+# 23 Dec 2026 (#423): the owner answered polls in writing and they stayed open, so a late tap counted as a new answer.
+ANSWERED_RE = re.compile(r"^[^\S\n]*@@ANSWERED\b[^\S\n]*:?[^\S\n]*(.*)$\n?", re.M)
+ASKS_SHOWN = 15
+
+
+def open_asks():
+    """The coordinator's own questions without a vote. Never an approval poll (mail, contact, config, ping, news,
+    draft), and never an agent's question: its text comes from outside and its vote goes to that agent."""
+    return {k: r for k, r in polls().items()
+            if r.get("kind") == "ask" and r.get("chat") == OWNER and not r.get("agent") and not r.get("done")}
+
+
+def ask_list():
+    """The open questions for the top of an owner turn, newest last, with the short id @@ANSWERED takes."""
+    if not CFG["ui"]["polls"]:
+        return ""
+    rows = [f"[{k[-6:]}] {' '.join(r['question'].split())[:120]}" for k, r in open_asks().items()]
+    more = f" ({len(rows) - ASKS_SHOWN} older ones not shown)" if len(rows) > ASKS_SHOWN else ""
+    return f"OPEN POLLS{more}:\n" + "\n".join(rows[-ASKS_SHOWN:]) + "\n\n" if rows else ""
+
+
+def take_answered(text):
+    """'@@ANSWERED: <id> <id> | <why>' -> those questions are closed, so a later tap changes nothing (on_vote).
+    It can only close, never vote or approve: no answer is recorded and nothing runs. Returns the text without it."""
+    bad = []
+    for line in ANSWERED_RE.findall(text or ""):
+        ids, _, why = line.partition("|")
+        ids = [i.upper() for i in re.findall(r"[0-9A-Fa-f]{6,}", ids)]
+        if not ids:
+            bad.append(line[:80] or "(no id)")
+        for i in ids:
+            hits = [k for k in polls() if k.upper().endswith(i)]
+            mine = [k for k in hits if k in open_asks()]
+            if len(hits) == 1 and mine:
+                polls({mine[0]: dict(polls()[mine[0]], done=True, closed=why.strip()[:200] or "in writing")})
+            elif not (len(hits) == 1 and polls()[hits[0]].get("done")):  # already closed or voted: nothing to say
+                bad.append(i)
+    if bad:
+        agent_note("relay", "@@ANSWERED did not close: " + ", ".join(bad) + ". It takes the id of one of your own open "
+                            "questions; an approval poll needs the owner's tap.")
+    return ANSWERED_RE.sub("\n", text or "").strip()  # "\n": a line under it never joins a note above it
 
 
 def digest(text):
@@ -3868,6 +3916,8 @@ def on_vote(vote_id, chat, sender, poll_id, choice, resumed=False):
         return mail_gate_reopen_tried(poll_id)
     if rec and rec.get("kind") in ("contactgate", "configgate", "news") and rec.get("done") and not resumed and rec["chat"] == chat:
         return send_text(OWNER, "That poll is closed: a new tap changes nothing. Ask me if it must change.")
+    if rec and rec.get("closed") and rec["chat"] == chat and choice not in ("", "(none)"):  # take_answered (#423)
+        return send_text(OWNER, "That question is already closed, so a tap changes nothing. Write me if you want to change the answer.")
     if not rec or rec.get("done") and not resumed or rec["chat"] != chat or choice in ("", "(none)"):
         return
     if resumed and vote_id in stopped_votes():  # a /stop stopped it before the crash or the limit

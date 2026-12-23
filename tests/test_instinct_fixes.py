@@ -51,6 +51,30 @@ class InstinctFixes(unittest.TestCase):
         later.assert_called_once()
         self.assertIn("v4 ready", relay.main_since("coordinator", lambda w: False, peek=True))
 
+    def test_night_digest_closes_a_poll_and_is_still_a_skip(self):  # #423
+        relay.CFG["owner"]["night"] = [23, 8]
+        self.news()
+        relay.polls({"3EB0AAAA01": {"kind": "ask", "chat": relay.OWNER, "question": "Joe?"}})
+        for answer in ("@@ANSWERED: AAAA01 | no\n@@SKIP", "@@SKIP\n@@ANSWERED: AAAA01 | no"):
+            relay._digest["due"] = True
+            with mock.patch.object(relay, "owner_night", return_value=True), \
+                    mock.patch.object(relay, "ask_owner_claude", return_value=answer), \
+                    mock.patch.object(relay, "digest_after_night") as later:
+                relay.coordinator_digest()
+            later.assert_called_once()
+            self.assertEqual(relay.polls()["3EB0AAAA01"].get("closed"), "no")
+            relay.polls({"3EB0AAAA01": {"kind": "ask", "chat": relay.OWNER, "question": "Joe?"}})
+
+    def test_owner_turn_shows_the_open_polls_and_the_answer_closes_one(self):  # #423
+        relay.polls({"3EB0AAAA01": {"kind": "ask", "chat": relay.OWNER, "question": "Joe?"}})
+        with mock.patch.dict(relay.CFG["ui"], polls=True), mock.patch.object(relay, "owner_night", return_value=False), \
+                mock.patch.object(relay, "ask_owner_claude", return_value="Ok.\n@@ANSWERED: AAAA01 | he said no") as ask, \
+                mock.patch.object(relay, "pick_react"), mock.patch.object(relay, "send_text") as send:
+            relay.owner_turn("m1", "tell Joe no", None)
+        self.assertIn("OPEN POLLS:\n[AAAA01] Joe?\n\n", ask.call_args[0][0].split(" SAYS:")[0])
+        self.assertEqual([c[0][1] for c in send.call_args_list], ["Ok."])
+        self.assertTrue(relay.polls()["3EB0AAAA01"]["done"])
+
     def test_night_digest_urgent_is_sent_and_read(self):
         relay.CFG["owner"]["night"] = [23, 8]
         self.news()

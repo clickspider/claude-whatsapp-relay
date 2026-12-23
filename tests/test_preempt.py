@@ -75,7 +75,7 @@ class Preempt(unittest.TestCase):
 
     def test_turn_after_a_cut_gets_the_cut_note(self):
         asked = []
-        cfg = {"owner": {"voice_replies": False, "name": "Dan"}, "threads": {"enabled": False}}
+        cfg = {"owner": {"voice_replies": False, "name": "Dan"}, "threads": {"enabled": False}, "ui": {"polls": False}}
         relay._owner_cut.add("m1")
         with Patch(CFG=cfg, OWNER="o", owner_prep=lambda m, t, mt: (t, False),
                    ask_owner_claude=lambda p: asked.append(p) or "ok", pick_react=lambda *a: None,
