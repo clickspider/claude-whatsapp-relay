@@ -242,6 +242,9 @@ def validate(cfg):
         err.append("bridge.api must point to 127.0.0.1 (the token must never leave this computer).")
     if not cfg["bridge"]["store"]:
         err.append("bridge.store is empty: set it to the bridge's store/ folder.")
+    cs = cfg["owner"]["cut_seconds"]
+    if isinstance(cs, bool) or not isinstance(cs, (int, float)) or cs < 0:
+        err.append("owner.cut_seconds must be a number >= 0.")
     nt = cfg["owner"]["night"]
     if nt and not (isinstance(nt, list) and len(nt) == 2 and all(isinstance(x, int) and 0 <= x <= 23 for x in nt)):
         err.append("owner.night must be [start_hour, end_hour], e.g. [23, 8], or [] for off.")
@@ -1954,9 +1957,9 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
         send_voice(OWNER, answer) if voice else send_text(OWNER, answer, quote=quote)
     if track == "digest":
         _digest["sent"] = True  # the body is out: an error after this never repeats the digest
-    send_tail(tail, track)
     if answer or drafts or tail:
-        _owner_sent[0] = time.time()
+        _owner_sent[0] = time.time()  # before the tail: a "yes" to the text while a file uploads is not early
+    send_tail(tail, track)
     mail_gate_ask()  # a mail the turn showed: its summary, files and poll come after the answer
     for c in contacts:
         try:
@@ -4815,8 +4818,9 @@ CUT_NOTE = ("(Your answer to some of these messages was cut off because newer on
 _owner_early = set()  # owner messages that came in before the last answer went out (#424)
 _owner_sent = [0.0]  # when the last message to the owner went out
 EARLY_NOTE = ("({which} came in before your last answer reached {name}: {name} had not read that answer yet. Never take it "
-              "as a reply or a yes to something only that answer said or asked. If that answer covers it already, "
-              "say only what is new or changes.)\n\n")
+              "as a reply or a yes to something only that answer said or asked. If it corrects "
+              "or cancels something you started, act on that first. If that answer covers it already, say only "
+              "what is new or changes.)\n\n")
 
 
 def owner_add(msg_id, content, media_type):
@@ -4835,20 +4839,30 @@ def owner_add(msg_id, content, media_type):
     enqueue("owner", owner_drain)
 
 
+def mark_early():
+    """Under owner_lock. On the in-flight record too: a restart or the usage limit keeps the mark."""
+    # the poll finds a message up to poll_seconds after it was sent: count that as before the answer too
+    seen = _owner_sent[0] + CFG["feedback"].get("poll_seconds", 2) + 1
+    for m in owner_buf:
+        if m[0] in _owner_early or (m[3] < seen and m[2] != "reaction" and not (m[1] or "").startswith('ANSWER to "')):
+            _owner_early.add(m[0])
+            rec = _inflight.get(m[0])
+            if rec and not rec.get("early"):
+                inflight(m[0], dict(rec, early=True))
+
+
 def owner_drain():
     wait = CFG["owner"]["batch_seconds"]
     while True:  # wait until nothing new came in for `wait` seconds
         with owner_lock:
             last = owner_buf[-1][3] if owner_buf else 0
+            mark_early()
         if time.time() - last >= wait:
             break
         time.sleep(0.3)
     with owner_lock:
         items = [m[:3] for m in owner_buf]
-        # the poll finds a message up to poll_seconds after it was sent: count that as before the answer too
-        seen = _owner_sent[0] + CFG["feedback"].get("poll_seconds", 2) + 1
-        _owner_early.update(m[0] for m in owner_buf if 0 < m[3] < seen  # 0 = put back after a cut: marked already
-                            and m[2] != "reaction" and not (m[1] or "").startswith('ANSWER to "'))  # these name their target
+        mark_early()
         owner_buf.clear()
         owner_sched[0] = False
         _wk.stops = stop_mark("owner")  # these came after any /stop (it clears owner_buf in the same lock)
@@ -4876,7 +4890,7 @@ def owner_batch(items):
     except Preempted:  # back in front of the newer messages: the drain queued by owner_add answers all
         _owner_cut.update(m[0] for m in rest)
         with owner_lock:
-            owner_buf[:0] = [(*m, 0) for m in rest]
+            owner_buf[:0] = [(*m, time.time()) for m in rest]
 
 
 # ---------- publish reminder (opt-in): local, tested, not yet public ----------
@@ -5043,6 +5057,8 @@ def resume_one(key, rec, notes, unsure):
             inflight(key)
     elif "route" in rec:  # not sent yet, or the bridge shows nothing of ours landed: run it again
         RESUMED.add(rec["route"][0])
+        if rec.get("early"):
+            _owner_early.add(rec["route"][0])
         route(*rec["route"])
         if key not in _claimed:
             inflight(key)
@@ -5286,6 +5302,8 @@ def resume_parked(now=None):
             on_vote(*rec["vote"], resumed=True)
         elif "route" in rec:
             LIMIT_RESUMED.add(rec["route"][0])
+            if rec.get("early"):
+                _owner_early.add(rec["route"][0])
             route(*rec["route"])
         elif "thread" in rec:
             n, prompt = rec["thread"]

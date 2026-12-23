@@ -194,6 +194,20 @@ class Queue(Base):
         with mock.patch.object(relay, "quoted_text", lambda *a: ""):
             self.assertTrue(relay.owner_prep("m1", "plan my week", "")[0].startswith(relay.LIMIT_NOTE))
 
+    def test_an_early_message_keeps_its_mark_over_the_limit(self):  # #424 review F1
+        relay._owner_early.clear()
+        self.addCleanup(relay._owner_early.clear)
+        relay.route("m1", relay.OWNER, "s", "yes", "")
+        relay.CFG["owner"]["batch_seconds"] = 0
+        with mock.patch.object(relay, "owner_batch", side_effect=self.limit()), \
+                mock.patch.object(relay, "_owner_sent", [relay.time.time()]):
+            with self.assertRaises(relay.ClaudeLimit):
+                relay.owner_drain()
+        self.assertEqual(relay._owner_early, set())
+        with mock.patch.object(relay, "route"):
+            relay.resume_parked(relay.time.time() + 3600)
+        self.assertEqual(relay._owner_early, {"m1"})
+
     def test_news_read_by_a_stopped_run_is_given_back(self):
         relay.main_log("#3 x (review)", "result of #3")
         relay.inflight("m2", {"route": ["m2", relay.OWNER, "s", "hi", ""]})

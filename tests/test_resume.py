@@ -70,6 +70,30 @@ class ResumeTests(unittest.TestCase):
         with mock.patch.object(relay, "quoted_text", lambda c, m: ""):
             self.assertTrue(relay.owner_prep("m9", "plan my week", "")[0].startswith(relay.RESUME_NOTE))
 
+    def test_an_early_message_keeps_its_mark_over_two_restarts(self):  # #424 review F1
+        self.addCleanup(relay._owner_early.clear)
+        relay.CFG["owner"]["batch_seconds"] = 0
+        relay.route("m1", relay.OWNER, "s", "yes", "")
+        sent = [relay.time.time()]
+        for _ in range(2):
+            with mock.patch.object(relay, "_owner_sent", sent), \
+                    mock.patch.object(relay, "limit_guard", side_effect=lambda ids, fn: self.assertEqual(relay._owner_early, {"m1"})), \
+                    mock.patch.object(relay, "done_job"):  # the process dies before the turn ends
+                relay.owner_drain()
+            self.assertTrue(self.saved()["m1"]["early"])
+            relay._owner_early.clear(), relay._inflight.clear(), relay._claimed.clear(), relay.owner_buf.clear()
+            sent = [0.0]  # a new process does not know when the last answer went out
+            relay.resume_jobs()
+            self.assertEqual(relay._owner_early, {"m1"})
+
+    def test_the_first_turn_with_a_handoff_note_is_never_cut(self):
+        seen = []
+        relay.write(relay.st("handoff-pending.md"), "open topics")
+        with mock.patch.object(relay, "claude_owner", side_effect=lambda *a: seen.append(relay._wk.preempt) or "ok"):
+            relay.ask_owner_claude("hi")
+            relay.ask_owner_claude("again")
+        self.assertEqual(seen, [False, True])
+
     def test_update_stops_runs_at_once(self):
         p = mock.Mock()
         relay._procs.add(p)

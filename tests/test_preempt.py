@@ -160,6 +160,32 @@ class Preempt(unittest.TestCase):
         self.assertTrue(self.turn(("m2", "b", ""))[0].startswith("(This message came in before"))
         self.assertNotIn("came in before", self.turn(("m3", "c", ""))[0])
 
+    def test_a_message_put_back_after_a_cut_is_early_for_an_answer_in_between(self):
+        early = []
+        cfg = {"owner": {"batch_seconds": 0}, "feedback": {"poll_seconds": 2}}
+
+        def cut(*a, **k):
+            raise relay.Preempted()
+
+        with Patch(CFG=cfg, OWNER="o", with_feedback=lambda c, m, s, fn: fn(), owner_turn=cut):
+            relay.owner_batch([("m1", "yes do it", "")])
+        relay._owner_sent[0] = time.time()  # a digest asked something before the next turn
+        relay.owner_buf.append(("m2", "and this", "", time.time()))
+        with Patch(CFG=cfg, limit_guard=lambda ids, fn: early.extend(sorted(relay._owner_early)), done_job=lambda k: None):
+            relay.owner_drain()
+        self.assertEqual(early, ["m1", "m2"])
+
+    def test_only_an_answer_that_goes_out_moves_the_sent_time(self):
+        cfg = {"owner": {"name": "Dan"}, "threads": {"enabled": False}, "ui": {"auto_quote": False, "polls": False}}
+        out = []
+        with Patch(CFG=cfg, OWNER="o", send_text=lambda *a, **k: out.append(a[1]), mail_gate_ask=lambda: None,
+                   take_watchmail=lambda a: a, send_tail=lambda *a, **k: None):
+            relay.coordinator_send("@@SKIP", "hi")
+            self.assertEqual((out, relay._owner_sent[0]), ([], 0.0))
+            relay.coordinator_send("Shall I send it?", "hi")
+        self.assertEqual(out, ["Shall I send it?"])
+        self.assertGreater(relay._owner_sent[0], time.time() - 5)
+
 
 if __name__ == "__main__":
     unittest.main()
