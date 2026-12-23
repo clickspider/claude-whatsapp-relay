@@ -21,7 +21,8 @@ class WaitRuleTests(unittest.TestCase):
             for custom in ("", "My own prompt."):
                 cfg["owner"]["system_prompt"] = custom
                 text = relay.owner_system(cfg)
-                for part in ("never sleep or poll", "keep three numbers apart",
+                for part in ("never sleep or poll", "your own subagents too", "exit 1 after a time limit",
+                             "always names the exact thing", "keep three numbers apart",
                              "ask only the first"):
                     self.assertIn(part, text)
         self.assertIn("under about 150 words", relay.THREAD_RULES.format(n=1, title="t", logs="l", lock="k"))
