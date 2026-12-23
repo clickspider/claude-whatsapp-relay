@@ -103,7 +103,7 @@ python3 relay.py plan                             # the exact claude commands, r
 scripts/install-launchd.sh                        # macOS: writes the launchd job + its watchdog (add --load to start)
 ```
 
-Needs: Python 3.11+, Claude Code, ffmpeg, whisper.cpp (`whisper-cli`), and a paired [whatsapp-mcp](https://github.com/verygoodplugins/whatsapp-mcp) bridge. Linux works without voice replies and launchd.
+Needs: Python 3.11+, Claude Code 2.1.257+, ffmpeg, whisper.cpp (`whisper-cli`), and a paired [whatsapp-mcp](https://github.com/verygoodplugins/whatsapp-mcp) bridge. Linux works without voice replies and launchd.
 
 Settings, risks and setup: [SETUP.md](SETUP.md), [SECURITY.md](SECURITY.md) and [relay.config.example.toml](relay.config.example.toml).
 
