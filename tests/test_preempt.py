@@ -11,6 +11,8 @@ class Preempt(unittest.TestCase):
         relay.owner_buf.clear()
         relay.owner_sched[0] = False
         relay._owner_cut.clear()
+        relay._owner_early.clear()
+        relay._owner_sent[0] = 0.0
 
     def test_cut_turn_goes_back_in_front_and_stays_in_flight(self):
         turns, done = [], []
@@ -75,7 +77,7 @@ class Preempt(unittest.TestCase):
 
     def test_turn_after_a_cut_gets_the_cut_note(self):
         asked = []
-        cfg = {"owner": {"voice_replies": False, "name": "Dan"}, "threads": {"enabled": False}}
+        cfg = {"owner": {"voice_replies": False, "name": "Dan", "cut_seconds": 15}, "threads": {"enabled": False}}
         relay._owner_cut.add("m1")
         with Patch(CFG=cfg, OWNER="o", owner_prep=lambda m, t, mt: (t, False),
                    ask_owner_claude=lambda p: asked.append(p) or "ok", pick_react=lambda *a: None,
@@ -85,6 +87,78 @@ class Preempt(unittest.TestCase):
         self.assertTrue(asked[0].startswith(relay.CUT_NOTE))
         self.assertFalse(asked[1].startswith(relay.CUT_NOTE))
         self.assertEqual(relay._owner_cut, set())
+
+    def test_only_a_young_run_is_cut_and_a_digest_always(self):
+        class P:
+            preempt = True
+
+            def __init__(self, cut_before):
+                self.cut_before, self.killed = cut_before, False
+
+            def terminate(self):
+                self.killed = True
+
+        young, old, digest = P(time.time() + 5), P(time.time() - 1), P(None)
+        with Patch(enqueue=lambda k, fn: None, _procs={young, old, digest}):
+            relay.owner_add("m", "more", "")
+        relay._preempted.clear()
+        self.assertEqual((young.killed, old.killed, digest.killed), (True, False, True))
+
+    def turn(self, *batch, reply="ok", sent=None):
+        """owner_turn with a fake Claude -> (prompt, cut_for during the run)."""
+        got = []
+        cfg = {"owner": {"voice_replies": False, "name": "Dan", "cut_seconds": 15}, "threads": {"enabled": False}}
+        with Patch(CFG=cfg, OWNER="o", owner_prep=lambda m, t, mt: (t, False),
+                   ask_owner_claude=lambda p: got.append((p, relay._wk.cut_for)) or reply,
+                   pick_react=lambda *a: None, coordinator_send=lambda *a, **k: None):
+            relay.owner_turn(None, None, None, batch=list(batch))
+        self.assertIsNone(relay._wk.cut_for)  # a digest after it is cut by any newer message again
+        return got[0]
+
+    def test_a_message_is_cut_at_most_once(self):
+        self.assertEqual(self.turn(("m1", "a", ""))[1], 15)
+        relay._owner_cut.add("m1")
+        self.assertEqual(self.turn(("m1", "a", ""), ("m2", "b", ""))[1], 0)
+
+    def test_run_claude_keeps_an_old_run_and_its_answer(self):
+        cfg = {"limits": {"run_timeout_seconds": 10}}
+        got = []
+
+        def run():
+            relay._wk.preempt, relay._wk.cut_for = True, 0
+            try:
+                got.append(relay.run_claude(["sh", "-c", "sleep 0.5; echo done"], ".", "").stdout.strip())
+            finally:
+                relay._wk.preempt, relay._wk.cut_for = False, None
+
+        with Patch(CFG=cfg, enqueue=lambda k, fn: None):
+            t = threading.Thread(target=run)
+            t.start()
+            for _ in range(50):
+                if relay._procs:
+                    break
+                time.sleep(0.02)
+            relay.owner_add("m", "new", "")
+            t.join(5)
+        self.assertEqual(got, ["done"])
+        self.assertEqual(relay.owner_buf[0][0], "m")  # it waits for the next turn
+
+    def test_a_message_from_before_the_answer_is_marked_as_early(self):
+        early, now = [], time.time()
+        cfg = {"owner": {"batch_seconds": 0}, "feedback": {"poll_seconds": 2}}
+        relay._owner_sent[0] = now - 10
+        relay.owner_buf[:] = [("old", "yes", "", now - 20), ("lag", "yes", "", now - 8), ("new", "yes", "", now - 5),
+                              ("vote", 'ANSWER to "Send?": Yes', None, now - 20), ("r", "👍", "reaction", now - 20)]
+        with Patch(CFG=cfg, limit_guard=lambda ids, fn: early.extend(sorted(relay._owner_early)), done_job=lambda k: None):
+            relay.owner_drain()
+        self.assertEqual(early, ["lag", "old"])
+        self.assertEqual(relay._owner_early, set())
+
+    def test_the_early_note_names_the_messages(self):
+        relay._owner_early.add("m2")
+        self.assertTrue(self.turn(("m1", "a", ""), ("m2", "b", ""))[0].startswith("(#2 came in before your last answer reached Dan"))
+        self.assertTrue(self.turn(("m2", "b", ""))[0].startswith("(This message came in before"))
+        self.assertNotIn("came in before", self.turn(("m3", "c", ""))[0])
 
 
 if __name__ == "__main__":

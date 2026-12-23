@@ -74,7 +74,7 @@ DEFAULTS = {
               "voice_file": "voice.md",
               "tools": FILE_TOOLS, "permission_mode": "acceptEdits", "mcp_config": "",
               "allowed_tools": [], "denied_tools": [], "extra_dirs": [],
-              "inherit_global_setup": False, "chrome": False, "batch_seconds": 8, "night": []},
+              "inherit_global_setup": False, "chrome": False, "batch_seconds": 8, "cut_seconds": 15, "night": []},
     "bridge": {"api": "http://127.0.0.1:8080/api", "store": "",
                "outbox": "~/.local/share/whatsapp-mcp/outbox"},
     "paths": {"claude": "claude", "ffmpeg": "ffmpeg", "whisper_cli": "whisper-cli",
@@ -1443,7 +1443,10 @@ def stop_mark(key):
 
 class Preempted(StopRun):
     """A new owner message came in before this owner run's answer went out: the run was killed and
-    one new turn answers everything (5 Nov 2026, like Instinct: no answer to half the messages)."""
+    one new turn answers everything (5 Nov 2026, like Instinct: no answer to half the messages).
+    Only in the first owner.cut_seconds of the run, and once per message (23 Dec 2026, #424): each message sent
+    during a long run threw its work away, one waited 5:21 behind 4 cuts. After that the answer goes out
+    first and the newer message gets the next turn."""
 
 
 _preempted = set()  # owner runs killed by a newer owner message
@@ -1570,6 +1573,8 @@ def run_claude(args, cwd, prompt):
     p.relay_key = getattr(_wk, "key", None)
     p.vote = getattr(_wk, "vote", None)  # a vote job's run: an owner-chat /stop ends it too (stop_runs)
     p.preempt = getattr(_wk, "preempt", False)
+    cut_for = getattr(_wk, "cut_for", None)  # an owner turn (owner_turn); None = a digest: a newer message always cuts it
+    p.cut_before = None if cut_for is None else time.time() + cut_for
     _procs.add(p)  # registered first, then checked (Instinct round 8): a /stop in between sees one or the other
     stops = p.stops = getattr(_wk, "stops", None)  # the job's /stop count: stop_runs spares newer work
     if p.vote in _stopped_votes or (stops and stops != stop_mark(p.relay_key)):  # /stop since the job started
@@ -1774,6 +1779,7 @@ def owner_turn(msg_id, text, media_type, batch=None):
     refs = {f"#{i}": (m[0], OWNER, m[1] or f"({m[2]})") for i, (m, _) in enumerate(items, 1) if m[0]}
     cut = any(m[0] in _owner_cut for m, _ in items)
     _owner_cut.difference_update(m[0] for m, _ in items)
+    early = [f"#{i}" for i, (m, _) in enumerate(items, 1) if m[0] in _owner_early]
     preps = [p for _, p in items]
     if len(preps) == 1:
         text, voice = preps[0]
@@ -1796,8 +1802,15 @@ def owner_turn(msg_id, text, media_type, batch=None):
     # The marker lets the daylog readers (night-draft.py) split the owner's words from the thread news.
     head += f"{CFG['owner']['name']} SAYS:\n" if head else ""
     unread = any(UNREAD in p for p, _ in preps)
-    head = (NIGHT_TURN if night else "") + (CUT_NOTE if cut else "") + (UNREAD_NOTE if unread else "") + head  # never inside the owner's own words (daylog, main log)
-    answer, emoji = take_react(apply_fixes(OWNER, ask_owner_claude(head + text)))
+    head = (NIGHT_TURN if night else "") + (CUT_NOTE if cut else "") + (
+        EARLY_NOTE.format(which=", ".join(early) if len(items) > 1 else "This message", name=CFG["owner"]["name"])
+        if early else "") + (UNREAD_NOTE if unread else "") + head  # never inside the owner's own words (daylog, main log)
+    _wk.cut_for = 0 if cut else CFG["owner"]["cut_seconds"]  # cut once already: this answer goes out
+    try:
+        reply = ask_owner_claude(head + text)
+    finally:
+        _wk.cut_for = None
+    answer, emoji = take_react(apply_fixes(OWNER, reply))
     if emoji not in REACT_EMOJI and threads_on and take_thread_markers(take_drafts(answer)[0])[1]:  # what dispatch reads (review R2-1)
         emoji = "👀"  # #232 (owner 19 Nov 12:37): work handed to a thread gets 👀 in code, never only by memory;
         # #395 review F1: a free emoji (🔎, ⏳) on a hand-off is replaced too, or the 👀->✅ swap never comes
@@ -1942,6 +1955,8 @@ def coordinator_send(answer, text, voice=False, refs=None, track=None):
     if track == "digest":
         _digest["sent"] = True  # the body is out: an error after this never repeats the digest
     send_tail(tail, track)
+    if answer or drafts or tail:
+        _owner_sent[0] = time.time()
     mail_gate_ask()  # a mail the turn showed: its summary, files and poll come after the answer
     for c in contacts:
         try:
@@ -4797,6 +4812,11 @@ _owner_cut = set()  # owner messages whose answer was cut by a newer message (se
 CUT_NOTE = ("(Your answer to some of these messages was cut off because newer ones came in. Nothing of it "
             "was sent. Look at what you already did in this session, do not redo finished steps, and answer "
             "all of them in one reply.)\n\n")
+_owner_early = set()  # owner messages that came in before the last answer went out (#424)
+_owner_sent = [0.0]  # when the last message to the owner went out
+EARLY_NOTE = ("({which} came in before your last answer reached {name}: {name} had not read that answer yet. Never take it "
+              "as a reply or a yes to something only that answer said or asked. If that answer covers it already, "
+              "say only what is new or changes.)\n\n")
 
 
 def owner_add(msg_id, content, media_type):
@@ -4805,7 +4825,8 @@ def owner_add(msg_id, content, media_type):
     with owner_lock:
         owner_buf.append((msg_id, content, media_type, time.time()))
         if media_type != "reaction":  # a newer message: the answer being written would miss it
-            for p in [p for p in list(_procs) if getattr(p, "preempt", False)]:
+            for p in [p for p in list(_procs) if getattr(p, "preempt", False)
+                      and (getattr(p, "cut_before", None) is None or time.time() < p.cut_before)]:
                 _preempted.add(p)
                 p.terminate()
         if owner_sched[0]:
@@ -4824,6 +4845,10 @@ def owner_drain():
         time.sleep(0.3)
     with owner_lock:
         items = [m[:3] for m in owner_buf]
+        # the poll finds a message up to poll_seconds after it was sent: count that as before the answer too
+        seen = _owner_sent[0] + CFG["feedback"].get("poll_seconds", 2) + 1
+        _owner_early.update(m[0] for m in owner_buf if 0 < m[3] < seen  # 0 = put back after a cut: marked already
+                            and m[2] != "reaction" and not (m[1] or "").startswith('ANSWER to "'))  # these name their target
         owner_buf.clear()
         owner_sched[0] = False
         _wk.stops = stop_mark("owner")  # these came after any /stop (it clears owner_buf in the same lock)
@@ -4834,6 +4859,7 @@ def owner_drain():
             waiting = {m[0] for m in owner_buf}
         for m in items:
             if m[0] not in waiting:  # cut by a newer message: still in flight, the next turn answers it
+                _owner_early.discard(m[0])
                 done_job(m[0])
 
 

@@ -27,9 +27,11 @@ timezone = "Europe/Amsterdam"
 new_session_hour = 4
 # Automatic /new (with the same hand-off) when the context passes this many tokens. 0 = never.
 max_context_tokens = 500000
-# Messages you send within this many seconds (or while Claude is still busy) get ONE answer. A newer
-# message cuts an answer that is not sent yet: the next turn answers all of them at once.
+# Messages you send within this many seconds get ONE answer.
 batch_seconds = 8
+# A newer message cuts an answer Claude is working on for less than this many seconds, once per message: the
+# next turn answers all of them. After that the answer goes out first, then the newer message. 0 = never cut.
+cut_seconds = 15
 # Where files you send (photos, PDFs, documents) are copied, so they land in your folder.
 # Relative to `folder`, e.g. "_inbox/whatsapp". "" = leave them in the bridge's media folder. LOW.
 media_dir = ""
