@@ -73,16 +73,23 @@ class BrowserKey(unittest.TestCase):
         self.assertNotIn("hooks", json.loads(self.args("")[self.args("").index("--settings") + 1]))
 
     def test_tab_topic_hook_only_when_the_helper_exists(self):
-        hooks = lambda x: json.loads(x[x.index("--settings") + 1])["hooks"]
-        with tempfile.NamedTemporaryFile(suffix=" t.py") as f, mock.patch.object(relay, "TAB_TOPIC", f.name):
-            h = hooks(self.args("browser = true\n"))
-            off = self.args("")
+        def hooks(extra):
+            args = relay.agent_args(cfg, dict(relay.agents(cfg)[0], **extra), "s", True)
+            return json.loads(args[args.index("--settings") + 1]).get("hooks", {})
+        with tempfile.TemporaryDirectory(suffix=" x") as tmp:  # a space in the path: must stay one word
+            cfg = relay.load_config(write_cfg(tmp, AGENT + "browser = true\n"))
+            helper = os.path.join(cfg["paths"]["state_dir"], "tab_topic.py")
+            self.assertEqual(len(hooks({})["PostToolUse"]), 1)
+            os.makedirs(os.path.dirname(helper), exist_ok=True)
+            with open(helper, "w"):
+                pass
+            h = hooks({})
+            self.assertEqual(hooks({"browser": False}), {})
         self.assertEqual(len(h["PreToolUse"]), 1)  # never before a call: it cannot allow or block anything
         self.assertIn("browser_guard.py", h["PostToolUse"][0]["hooks"][0]["command"])
-        self.assertEqual(shlex.split(h["PostToolUse"][1]["hooks"][0]["command"])[-3:], [f.name, "--agent", "carl"])
-        self.assertNotIn("hooks", json.loads(off[off.index("--settings") + 1]))
-        with mock.patch.object(relay, "TAB_TOPIC", "/nonexistent/t.py"):
-            self.assertEqual(len(hooks(self.args("browser = true\n"))["PostToolUse"]), 1)
+        e = h["PostToolUse"][1]
+        self.assertEqual((e["matcher"], e["hooks"][0]["timeout"]), ("mcp__claude-in-chrome__(tabs_context_mcp|navigate)", 5))
+        self.assertEqual(shlex.split(e["hooks"][0]["command"]), [sys.executable, "-I", helper, "--agent", "carl"])
 
     def test_validate_unrestricted_and_bad_sites(self):
         with tempfile.TemporaryDirectory() as tmp:
