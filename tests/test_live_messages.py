@@ -209,6 +209,7 @@ class Live(unittest.TestCase):
                 runs = self.runs()
                 self.assertIn("and more", runs[n]["seen"][1])  # taken in, but that answer never came
                 self.assertIn("and more", runs[n + 1]["seen"][0])
+                self.assertIn(relay.RETAKE_NOTE, runs[n + 1]["seen"][0])  # it may have acted on it already (review N1)
                 self.assertEqual(self.sent[-1], f"answer {n + 1}")
                 self.assertNotIn(f"b{i}", relay._inflight)
 
@@ -286,12 +287,14 @@ class Live(unittest.TestCase):
         self.until(lambda: self.sent)
         self.idle()
         self.assertIn("(#2 came in before your last answer reached", self.runs()[0]["seen"][1])
+        self.assertNotIn("came in before your last", relay.read(relay.st("threads/main.md")))  # not his words (review N3)
 
     def test_handoff_and_digest_runs_get_no_inbox_and_a_message_cuts_a_digest(self):
-        got, rules = [], set()
+        got, rules = [], {}
+        relay._wk.joined = []
 
         def run(args, cwd, prompt):
-            rules.add(args[args.index("--append-system-prompt") + 1])
+            rules.setdefault(args[-1], set()).add(args[args.index("--append-system-prompt") + 1])
             got.append((prompt.split(":")[0], "hooks" in json.loads(args[args.index("--settings") + 1]), relay._wk.preempt, relay._live["box"]))
             return subprocess.CompletedProcess(args, 0, "ok", "")
         relay._wk.preempt = relay._wk.live = False
@@ -302,9 +305,14 @@ class Live(unittest.TestCase):
             relay.claude_owner("LIVE: x", "s2", False, True), relay.claude_owner("DIGEST: x", "s2", False)
         self.assertEqual(got[:2], [("DIGEST", False, True, ""), ("HANDOFF", False, False, "")])
         self.assertTrue(got[2][1])
-        self.assertEqual(len(rules), 2)  # one text per session: another one costs a full rewrite of the prompt cache
+        self.assertEqual([len(x) for x in rules.values()], [1, 1])  # one text per session: another one costs a full rewrite of the prompt cache
 
     def test_the_prompt_is_fresh_in_owner_and_agent_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = relay.load_config(write_cfg(d, '[[agent]]\nname = "alex"\njid = "31600000001@s.whatsapp.net"\n'))
+            a = relay.agent_args(cfg, relay.agents(cfg)[0], "sid", False)
+        self.assertEqual(a[a.index("--system-prompt-snapshot") + 1], "off")
+        self.assertEqual(a[-2:], ["--resume", "sid"])  # agent runs without a session cut these two off
         a = relay.owner_args(relay.CFG, "sid", False)
         self.assertEqual(a[a.index("--system-prompt-snapshot") + 1], "off")
         self.plan({"steps": 0})
@@ -344,6 +352,57 @@ class Live(unittest.TestCase):
             self.until(lambda: len(self.sent) == 2)
             self.idle()
         self.assertEqual(sum("spoken words" in s for r in self.runs() for s in r["seen"]), 1)
+
+    def test_a_long_message_waits_for_its_own_turn(self):  # review N2: a long hook text comes through as a preview
+        self.plan({"steps": 3})
+        self.say("m1", "work")
+        self.started()
+        self.say("m2", "a" * 5000)
+        self.say("m3", "b" * 5000)
+        self.until(lambda: len(self.sent) == 2)
+        self.idle()
+        text = ["".join(r["seen"]) for r in self.runs()]
+        self.assertTrue("a" * 5000 in text[0] or "a" * 5000 in text[1])
+        self.assertEqual(sum(t.count("b" * 5000) for t in text), 1)
+        self.assertTrue(all(len(s) < 9000 for s in self.runs()[0]["seen"]))
+        self.sent.clear()
+        self.plan({}, {}, {"steps": 3})
+        self.say("m4", "work")
+        self.started(3)
+        self.say("m5", "c" * 9000)
+        self.until(lambda: len(self.sent) == 2)
+        self.idle()
+        self.assertEqual(len(self.runs()[2]["seen"]), 1)
+        self.assertIn("c" * 9000, self.runs()[3]["seen"][0])
+
+    def test_each_run_has_its_own_inbox(self):  # review N4: a run that outlived its relay never takes a new message
+        a, b = relay.live_open(), relay.live_open()
+        relay.live_close(False)
+        self.assertNotEqual(a, b)
+        self.assertFalse(os.path.exists(a))
+        self.assertTrue(os.path.isdir(b))
+
+    def test_a_joined_voice_note_gets_a_voice_answer_and_the_reaction(self):
+        self.plan({"steps": 3, "out": "ok\n@@REACT: 👍"})
+        relay.CFG["owner"]["voice_replies"] = True
+        spoken, slot = [], {}
+
+        def feedback(c, m, s, fn):
+            relay._react.slot = slot
+            slot.update(chat=c, msg_id=m, sender=s, done=False)
+            try:
+                fn()
+            finally:
+                relay._react.slot = None
+        real = relay.owner_prep
+        with mock.patch.object(relay, "send_voice", lambda c, t: spoken.append(t)), mock.patch.object(relay, "with_feedback", feedback), \
+                mock.patch.object(relay, "owner_prep", lambda m, t, mt: (real(m, t, mt)[0], m == "m2")):
+            self.say("m1", "work")
+            self.started()
+            self.say("m2", "spoken")
+            self.until(lambda: spoken)
+            self.idle()
+        self.assertEqual((spoken, slot["msg_id"]), (["ok"], "m2"))
 
     def test_on_live_message_gets_the_words_of_a_joined_message(self):
         hook, out = relay.st("on_live_message"), os.path.join(self.tmp.name, "got")

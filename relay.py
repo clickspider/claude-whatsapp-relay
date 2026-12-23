@@ -520,7 +520,7 @@ def owner_system(cfg):
 
 
 # #425 (23 Dec 2026): a resumed session keeps the system prompt of its first run, so changed rules (RULES.md, the base
-# rules, a new marker) did not reach a session that went on: yakov ran on rules of 10 Nov. "off" = built again on every
+# rules, a new marker) did not reach a session that went on: one agent ran on rules of six weeks before. "off" = built again on every
 # run; the cache is only lost when the text really changed. Needs Claude Code 2.1.257 or later.
 FRESH_PROMPT = ["--system-prompt-snapshot", "off"]
 
@@ -4996,12 +4996,18 @@ LIVE_RULE = (
     "planned to say or ask now. Answer everything in ONE reply; the numbers go on (#2, #3, ...), also for @@QUOTE.")
 
 
+LIVE_MAX = 8000  # characters: Claude Code shows a longer hook text only as a preview and a file path (review N2)
+RETAKE_NOTE = ("(You already got this message in your last run, but no answer went out. Look at what you already did in this "
+               "session and do not redo finished steps.)\n")
+
+
 def live_open():
     """An owner run starts: an empty inbox for the messages that come in while it works. "" = no folder, then they
     wait for the next turn."""
-    box = st("owner-inbox")
+    home = st("owner-inbox")
+    box = os.path.join(home, str(time.time_ns()))  # one per run: a run that outlived its relay never takes it (review N4)
     try:
-        shutil.rmtree(box, ignore_errors=True)  # what a dead run left: its messages are still in owner_buf or in flight
+        shutil.rmtree(home, ignore_errors=True)  # what a dead run left: its messages are still in owner_buf or in flight
         os.makedirs(box)
     except OSError as e:
         print(f"no owner inbox, new messages wait for the next turn: {e}", flush=True)
@@ -5045,11 +5051,13 @@ def live_feed():
                 at = datetime.datetime.fromtimestamp(m[3], ZoneInfo(CFG["owner"]["timezone"]))
                 no = f"#{_live['n'] + len(_live['put']) + 1}"
                 mark_early()  # just after the last answer: this turn began at once, so the mark is still to come
-                body = (EARLY_NOTE.format(which=no, name=CFG["owner"]["name"]) if m[0] in _owner_early else "") + \
-                    f"{no} (came in {at:%H:%M}, while you worked) {text}"
+                body = f"{no} (came in {at:%H:%M}, while you worked) {text}"
+                if len(body) + sum(len(b) for _, b, _, f in _live["put"] if not os.path.exists(f + ".taken")) > LIVE_MAX:
+                    return
+                early = EARLY_NOTE.format(which=no, name=CFG["owner"]["name"]) if m[0] in _owner_early else ""
                 f = os.path.join(box, f"owner-{time.time_ns()}.md")
                 try:
-                    write(f, body)
+                    write(f, early + body)  # the note never counts as the owner's own words (daylog, main log)
                 except OSError as e:
                     print(f"live message {m[0]} waits for the next turn: {e}", flush=True)
                     return
@@ -5067,6 +5075,9 @@ def live_close(ok):
                 owner_buf.remove(m)
                 _prepped.pop(m[0], None)
                 _wk.joined.append((m, body, voice))
+        for m, _, voice, f in put:  # taken in, maybe acted on, and then the run failed (review N1)
+            if not ok and m in owner_buf and os.path.exists(f + ".taken"):
+                _prepped[m[0]] = (RETAKE_NOTE + _prepped[m[0]][0], voice)
     if ok and _wk.joined:
         live_log([body for _, body, _ in _wk.joined])
 
