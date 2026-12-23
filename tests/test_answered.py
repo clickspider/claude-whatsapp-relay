@@ -11,6 +11,8 @@ GATES = ("mailgate", "contactgate", "configgate", "ping", "news", "draft")
 
 
 class Answered(unittest.TestCase):
+    HEAD = "OPEN POLLS (answered in writing or replaced? close with '@@ANSWERED: <id> <id> | <why>'"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -63,8 +65,9 @@ class Answered(unittest.TestCase):
         relay.take_answered("@@ANSWERED: AAAA01 | two polls end like this")
         relay.take_answered("@@ANSWERED: FFFFFF")
         relay.take_answered("@@ANSWERED: the Joe one")
+        relay.take_answered("@@ANSWERED: BBB02 | too short")
         self.assertEqual(list(relay.open_asks()), [A, B])
-        self.assertEqual(len(self.notes), 3)
+        self.assertEqual(len(self.notes), 4)
 
     def test_a_vote_that_came_first_stays_and_makes_no_noise(self):
         relay.on_vote("V1", O, "o", A, "Yes")
@@ -72,15 +75,59 @@ class Answered(unittest.TestCase):
         self.assertNotIn("closed", relay.polls()[A])
         self.assertEqual(self.notes, [])
 
+    def test_a_close_between_the_read_and_the_mark_of_a_tap_wins(self):  # review F1
+        real = relay.inflight
+        def late(key, rec=None):
+            if rec:
+                relay.take_answered("@@ANSWERED: AAAA01 | no")
+            return real(key, rec) if rec else real(key)
+        with Patch(inflight=late):
+            relay.on_vote("V1", O, "o", A, "Yes")
+        self.assertEqual(self.votes, [])
+        self.assertIn("already closed", self.sent[-1][1])
+        self.assertNotIn("V1", relay._inflight)
+
+    def test_a_tap_between_the_read_and_the_close_wins(self):  # review F1
+        real = relay.open_asks
+        def late():
+            out = real()
+            relay.on_vote("V1", O, "o", A, "Yes")
+            return out
+        with Patch(open_asks=late):
+            relay.take_answered("@@ANSWERED: AAAA01 | no")
+        self.assertEqual(self.votes, ['ANSWER to "Joe?": Yes'])
+        self.assertNotIn("closed", relay.polls()[A])
+
+    def test_a_failed_write_never_stops_the_answer(self):  # review F7
+        def boom(*a, **k):
+            raise OSError("disk full")
+        with Patch(poll_finish=boom):
+            self.assertEqual(relay.take_answered("Hi\n@@ANSWERED: AAAA01"), "Hi")
+        self.assertIn("disk full", self.notes[0])
+
+    def test_a_marker_in_a_draft_stays_text(self):  # review F2, F6
+        text = "@@DRAFT\nhi\n@@ANSWERED: AAAA01 | x\nbye\n@@END"
+        self.assertFalse(relay.silent(text))
+        relay.coordinator_send(text, "")
+        self.assertIn("@@ANSWERED: AAAA01", self.sent[0][1])
+        self.assertIn(A, relay.open_asks())
+
+    def test_a_close_is_on_the_timeline(self):  # review F3
+        logs = []
+        relay.CFG["threads"]["enabled"] = True
+        with Patch(main_log=lambda who, t: logs.append((who, t))):
+            relay.take_answered("@@ANSWERED: AAAA01 | he said no")
+        self.assertEqual(logs, [("COORDINATOR", 'Polls closed without a tap: "Joe?" (he said no)')])
+
     def test_the_line_ends_a_note_above_it(self):
         rest, notes = relay.take_thread_markers(relay.take_answered("@@TO #5: do this:\n1. x\n@@ANSWERED: AAAA01 | y\nOwner text"))
         self.assertEqual((rest, notes), ("Owner text", [("to", "5", "do this:\n1. x")]))
 
     def test_list_is_short_and_newest(self):
-        self.assertEqual(relay.ask_list(), "OPEN POLLS:\n[AAAA01] Joe?\n[BBBB02] Fuel?\n\n")
+        self.assertEqual(relay.ask_list(), self.HEAD + "):\n[AAAA01] Joe?\n[BBBB02] Fuel?\n\n")
         relay.polls({f"3EB0EEEE{i:02d}": {"kind": "ask", "chat": O, "question": f"q{i}"} for i in range(20)})
         lines = relay.ask_list().strip().splitlines()
-        self.assertEqual((lines[0], len(lines), lines[-1]), ("OPEN POLLS (7 older ones not shown):", 16, "[EEEE19] q19"))
+        self.assertEqual((lines[0], len(lines), lines[-1]), (self.HEAD + "; 7 older ones not shown):", 16, "[EEEE19] q19"))
         relay.CFG["ui"]["polls"] = False
         self.assertEqual(relay.ask_list(), "")
 
