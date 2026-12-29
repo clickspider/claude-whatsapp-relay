@@ -16,7 +16,7 @@ is dead): put the ping address of an outside timer (for example Healthchecks.io)
 then sends it one empty GET, only while the relay beats AND the bridge is connected to WhatsApp. When the pings stop,
 that service tells you by mail or push. No file = off. The address is a secret: it is never printed.
 Usage: relay_watchdog.py --config path/to/relay.config.toml"""
-import datetime, http.client, json, os, sqlite3, subprocess, sys, time, tomllib, urllib.error, urllib.request
+import datetime, http.client, json, os, signal, sqlite3, subprocess, sys, time, tomllib, urllib.error, urllib.request
 from zoneinfo import ZoneInfo
 
 STALE = 120  # seconds without a heartbeat before the watchdog starts counting
@@ -150,7 +150,7 @@ def alive(s, tok, now=None):
     """The relay beats AND the bridge says it is connected to WhatsApp; any doubt = False = no ping.
     Not tick() == "ok": after a sleep that is also "ok" while the heartbeat is still old."""
     try:
-        if (now or time.time()) - os.path.getmtime(os.path.join(s["state"], "heartbeat")) >= STALE:
+        if abs((now or time.time()) - os.path.getmtime(os.path.join(s["state"], "heartbeat"))) >= STALE:
             return False
         req = urllib.request.Request(f"{s['api']}/health", headers={"Authorization": "Bearer " + tok})
         with urllib.request.urlopen(req, timeout=5) as r:
@@ -193,7 +193,9 @@ def main(argv):
     what = tick(s)
     if what != "ok":  # "restarted", "healed" and "retry" only here in the log, never on WhatsApp
         print(f"{time.strftime('%H:%M')} watchdog: {what}", flush=True)
+    signal.alarm(30)  # urlopen's timeout is per read: a hanging answer ends this job, never blocks the next tick
     bad = ping() if alive(s, tok) else ""
+    signal.alarm(0)
     if bad:
         print(f"{time.strftime('%H:%M')} watchdog: ping not sent: {bad}", flush=True)
     return 0

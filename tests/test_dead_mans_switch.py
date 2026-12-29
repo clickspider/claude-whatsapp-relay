@@ -1,7 +1,7 @@
 """29 Dec 2026: the watchdog runs on the same Mac and sends through the same bridge, so it is silent when they die.
 An outside timer now gets a ping only while the relay beats and the bridge is connected to WhatsApp.
 Real local servers, no mocks of urllib. Run: python3 -m unittest discover tests"""
-import contextlib, http.server, importlib.util, io, os, socket, tempfile, threading, time, unittest
+import contextlib, http.server, importlib.util, io, os, socket, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -47,6 +47,7 @@ class DeadMansSwitch(unittest.TestCase):
 
     def test_old_or_missing_heartbeat_is_not_alive(self):
         self.assertFalse(watchdog.alive(self.s, "tok", time.time() + watchdog.STALE + 1))
+        self.assertFalse(watchdog.alive(self.s, "tok", time.time() - 3600), "a heartbeat from the future")
         os.remove(self.hb)
         self.assertFalse(watchdog.alive(self.s, "tok"))
 
@@ -98,6 +99,31 @@ class DeadMansSwitch(unittest.TestCase):
         self.assertIn("ping not sent: HTTP 500", log)
         self.health = (503, b'{"connected": false}')
         self.assertEqual(self.run_main(), (0, ""))
+
+    def test_the_old_watchdog_acts_before_the_ping(self):
+        order = []
+        s = {**self.s, "enabled": True, "owner": "1@s.whatsapp.net"}
+        with mock.patch.object(watchdog, "settings", lambda c: s), mock.patch.object(watchdog, "token", lambda s: "tok"), \
+                mock.patch.object(watchdog, "tick", lambda s: order.append("tick") or "ok"), \
+                mock.patch.object(watchdog, "ping", lambda: order.append("ping") or ""):
+            watchdog.main([])
+        self.assertEqual(order, ["tick", "ping"])
+
+    def test_http_error_shows_only_the_code(self):
+        with open(self.file, "w") as f:
+            f.write("https://x.test/SECRET")
+        err = watchdog.urllib.error.HTTPError("https://x.test/SECRET", 500, "SECRET", {}, None)
+        with mock.patch.object(watchdog.urllib.request, "urlopen", side_effect=err):
+            self.assertEqual(watchdog.ping(self.file), "HTTP 500")
+
+    def test_a_hanging_answer_ends_the_job(self):
+        code = ("import importlib.util, signal, sys, time\n"
+                "sp = importlib.util.spec_from_file_location('w', sys.argv[1]); w = importlib.util.module_from_spec(sp)\n"
+                "sp.loader.exec_module(w); real = signal.alarm; signal.alarm = lambda n: real(min(n, 1))\n"
+                "w.settings = lambda c: {'enabled': True, 'owner': 'x'}; w.token = lambda s: ''; w.tick = lambda s: 'ok'\n"
+                "w.alive = lambda s, t: True; w.ping = lambda: time.sleep(20)\nw.main([])")
+        p = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "scripts", "relay_watchdog.py")], timeout=10)
+        self.assertEqual(p.returncode, -14)  # SIGALRM
 
     def test_after_a_sleep_ok_with_an_old_heartbeat_does_not_ping(self):
         old = time.time() - 3600
