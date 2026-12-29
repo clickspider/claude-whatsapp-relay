@@ -7020,7 +7020,7 @@ def watchdog_back():
 
 
 def main_loop():
-    heartbeat()
+    # no heartbeat here: a relay that dies at each start would look alive (#449). The first beat is 10 ticks in.
     c = db("messages.db")
     cur = st("last-rowid")
     if os.path.exists(cur):

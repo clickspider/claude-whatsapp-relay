@@ -311,6 +311,8 @@ effort_high_words = []
 # When the relay's heartbeat stops for down_minutes, it sends you ONE WhatsApp message through the bridge;
 # the relay says "back" after its next start. Plain code, no AI. owner.night = it waits for the morning;
 # night = [] here alerts at once, also at night.
+# It cannot tell you when the whole Mac, the internet or the bridge is dead. For that, put the secret ping address of an
+# outside timer (for example Healthchecks.io) in ~/.config/claude-whatsapp-relay/ping-url (chmod 600); see the script.
 enabled = true
 down_minutes = 3
 down_text = "The relay is down since {since} and does not answer. Log: {log}"

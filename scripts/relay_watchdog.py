@@ -10,8 +10,13 @@ max KICKS_PER_HOUR) and waits WAIT_AFTER_KICK for a fresh heartbeat: back = one 
 and <state>/watchdog-down.json; one more restart RETRY_AFTER later, without a second message. The relay
 itself says "back" after its next start (only when that file exists, so only after a message) and removes
 that file. Asleep (a gap between two ticks) = no alarm; owner.night (or watchdog.night) = wait for the morning.
+
+Optional dead man's switch, for what this job cannot tell you itself (the Mac, the internet, the bridge or this job
+is dead): put the ping address of an outside timer (for example Healthchecks.io) in PING_FILE, chmod 600. Every tick
+then sends it one empty GET, only while the relay beats AND the bridge is connected to WhatsApp. When the pings stop,
+that service tells you by mail or push. No file = off. The address is a secret: it is never printed.
 Usage: relay_watchdog.py --config path/to/relay.config.toml"""
-import datetime, http.client, json, os, sqlite3, subprocess, sys, time, tomllib, urllib.error, urllib.request
+import datetime, http.client, json, os, signal, sqlite3, subprocess, sys, time, tomllib, urllib.error, urllib.request
 from zoneinfo import ZoneInfo
 
 STALE = 120  # seconds without a heartbeat before the watchdog starts counting
@@ -19,6 +24,7 @@ WAIT_AFTER_KICK = 120  # a restart gets this long to touch the heartbeat before 
 RETRY_AFTER = 600  # after the message: one more restart this much later, no second message
 KICKS_PER_HOUR = 3  # then it only waits (and tells the owner once)
 GAP = 180    # a gap this long between two ticks = the Mac slept: start counting again
+PING_FILE = "~/.config/claude-whatsapp-relay/ping-url"  # the outside timer's address; no file = no pings
 
 
 def path(p, base):
@@ -140,18 +146,58 @@ def tick(s, now=None, sender=send, kicker=kick):
     return what
 
 
+def alive(s, tok, now=None):
+    """The relay beats AND the bridge says it is connected to WhatsApp; any doubt = False = no ping.
+    Not tick() == "ok": after a sleep that is also "ok" while the heartbeat is still old."""
+    try:
+        if abs((now or time.time()) - os.path.getmtime(os.path.join(s["state"], "heartbeat"))) >= STALE:
+            return False
+        req = urllib.request.Request(f"{s['api']}/health", headers={"Authorization": "Bearer " + tok})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.load(r).get("connected") is True
+    except Exception:  # no heartbeat, bridge gone, 503 = disconnected, odd answer
+        return False
+
+
+def ping(file=PING_FILE):
+    """One empty GET to the outside timer. Returns "" (sent, or not set up) or what went wrong, never the address."""
+    try:
+        with open(os.path.expanduser(file)) as f:
+            url = f.read().strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as e:
+        return f"cannot read the ping file ({type(e).__name__})"
+    if not url.startswith("https://") or len(url.split()) != 1:
+        return "the ping file does not hold one https address"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            # Healthchecks.io answers 200 "OK (not found)" to an address it does not know
+            return "the timer does not know this address" if b"not found" in r.read(200) else ""
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}"
+    except Exception as e:  # the error text can hold the address: only its type
+        return type(e).__name__
+
+
 def main(argv):
     conf = argv[argv.index("--config") + 1] if "--config" in argv else "relay.config.toml"
     s = settings(conf)
     if not s["enabled"] or not s["owner"]:
         return 0
+    tok = ""
     try:
-        token(s)  # every tick, so a token this job cannot read shows in the log before an outage needs it
+        tok = token(s)  # every tick, so a token this job cannot read shows in the log before an outage needs it
     except OSError as e:
         print(f"{time.strftime('%H:%M')} watchdog: cannot read the bridge token: {e}", flush=True)
     what = tick(s)
     if what != "ok":  # "restarted", "healed" and "retry" only here in the log, never on WhatsApp
         print(f"{time.strftime('%H:%M')} watchdog: {what}", flush=True)
+    signal.alarm(30)  # urlopen's timeout is per read: a hanging answer ends this job, never blocks the next tick
+    bad = ping() if alive(s, tok) else ""
+    signal.alarm(0)
+    if bad:
+        print(f"{time.strftime('%H:%M')} watchdog: ping not sent: {bad}", flush=True)
     return 0
 
 
