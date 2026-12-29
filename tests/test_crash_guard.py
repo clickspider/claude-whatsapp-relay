@@ -1,7 +1,7 @@
 """6 Nov 2026: a saved relay.py with a missing import passed py_compile, the relay crash-looped for 35 minutes
 and nobody was told. The update now checks that the new code loads, and a watchdog outside the relay tells
 the owner when it is down. Run: python3 -m unittest discover tests"""
-import importlib.util, json, os, shutil, sys, tempfile, unittest
+import contextlib, importlib.util, json, os, shutil, sys, tempfile, unittest
 from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -107,6 +107,27 @@ class CrashGuard(unittest.TestCase):
         self.assertEqual(s["owner"], relay.OWNER)
         self.assertEqual(s["minutes"], relay.DEFAULTS["watchdog"]["down_minutes"])
         self.assertEqual(s["text"], relay.DEFAULTS["watchdog"]["down_text"])
+
+    def test_a_relay_that_dies_at_start_leaves_no_heartbeat(self):  # #449: a crash loop looked alive to both watchdogs
+        for name in ("db", "new_rows"):
+            with mock.patch.object(relay, name, side_effect=RuntimeError("broken store")), \
+                    mock.patch.object(relay, "mail_gate_sweep", lambda: None), mock.patch.object(relay, "resume_jobs", lambda: None), \
+                    mock.patch.object(relay, "book_recover_all", lambda: None), \
+                    (mock.patch.object(relay, "db", lambda f: mock.Mock(execute=lambda q: mock.Mock(fetchone=lambda: [0])))
+                     if name == "new_rows" else contextlib.nullcontext()):
+                self.assertRaises(RuntimeError, relay.main_loop)
+            self.assertFalse(os.path.exists(relay.st("heartbeat")), name)
+
+    def test_a_running_loop_beats(self):
+        class Stop(BaseException):
+            pass
+        with mock.patch.object(relay, "db", lambda f: mock.Mock(execute=lambda q: mock.Mock(fetchone=lambda: [0]))), \
+                mock.patch.object(relay, "new_rows", lambda c, last, cutoff: ([], last)), \
+                mock.patch.object(relay, "mail_gate_sweep", lambda: None), mock.patch.object(relay, "resume_jobs", lambda: None), \
+                mock.patch.object(relay, "book_recover_all", lambda: None), \
+                mock.patch.object(relay.time, "sleep", side_effect=[None] * 9 + [Stop()]):
+            self.assertRaises(Stop, relay.main_loop)
+        self.assertTrue(os.path.exists(relay.st("heartbeat")))
 
     def test_relay_back_after_watchdog_alert(self):
         relay.heartbeat()
